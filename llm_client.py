@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import math
 import re
 from dataclasses import dataclass
@@ -15,16 +16,19 @@ from config import ApiSettings
 class LLMError(Exception):
     """str(exc) — короткий статус для бара, detail — подробности для полного вида."""
 
-    def __init__(self, status: str, detail: str = "", retry_after: float = 0):
+    def __init__(self, status: str, detail: str = "", retry_after: float = 0, temporary: bool = False, truncated: bool = False):
         super().__init__(status)
         self.detail = detail
         self.retry_after = retry_after
+        self.temporary = temporary  # есть смысл повторить тот же запрос
+        self.truncated = truncated  # модель упёрлась в предел токенов
 
 
 @dataclass
 class Answer:
     short: str
     full: str
+    raw: str = ""  # исходный ответ модели, только для debug_mode
 
 
 def parse_retry_after(value: str | None) -> float:
@@ -47,12 +51,27 @@ def parse_options(text: str) -> str:
     return ", ".join(str(n) for n in sorted(numbers) if 1 <= n <= MAX_OPTION) or "0"
 
 
+def parse_choice(text: str) -> str:
+    """Номера из JSON-ответа. Номер, которого нет среди выписанных вариантов, отбрасывается."""
+    start, end = text.find("{"), text.rfind("}")
+    try:
+        data = json.loads(text[start : end + 1]) if start >= 0 else None
+    except ValueError:
+        data = None
+    if not isinstance(data, dict) or "answers" not in data:
+        return parse_options(text) if start < 0 else "0"
+    answers, options = data["answers"], data.get("options")
+    limit = len(options) if isinstance(options, list) and options else MAX_OPTION
+    numbers = {int(n) for n in re.findall(r"\d+", json.dumps(answers))}
+    return ", ".join(str(n) for n in sorted(numbers) if 1 <= n <= min(limit, MAX_OPTION)) or "0"
+
+
 def make_answer(text: str, mode: str) -> Answer:
     # Некоторые локальные модели присылают рассуждения прямо в тексте ответа.
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
     if mode == "digit":
-        options = parse_options(text)
-        return Answer(short=options, full=options)
+        options = parse_choice(text)
+        return Answer(short=options, full=options, raw=text)
     if not text:
         raise LLMError("Err: empty answer")
     source = text.splitlines()[0] if mode == "detailed" else text
@@ -65,6 +84,7 @@ class LLMClient:
         self._options = options
         self._http: httpx.AsyncClient | None = None
         self.limits = ""  # остаток лимитов из последнего ответа
+        self.usage = ""  # расход токенов последнего ответа, для лога
 
     def check(self) -> None:
         """Проверка настроек до снимка экрана: без ключа снимать нечего."""
@@ -77,12 +97,17 @@ class LLMClient:
         if not api.model:
             raise LLMError("Err: no MODEL_NAME", "Заполните MODEL_NAME в файле .env и перезапустите программу.")
 
-    async def ask(self, image: bytes, mime: str, mode: str) -> Answer:
+    async def ask(self, image: bytes, mime: str, mode: str, effort: str | None = None) -> Answer:
+        """effort заменяет llm.reasoning_effort для одного запроса (только Groq)."""
         self.check()
         api = self._api
         encoded = base64.b64encode(image).decode("ascii")
         build = self._gemini if api.provider == "gemini" else self._openai
         url, headers, body = build(mode, encoded, mime)
+        if effort and api.provider == "groq":
+            body["reasoning_effort"] = effort
+            if effort == "none":
+                body.pop("reasoning_format", None)
         try:
             if self._http is None:
                 # Общий предел задаёт asyncio.timeout: таймауты httpx действуют на каждый этап отдельно.
@@ -94,7 +119,7 @@ class LLMClient:
         except (httpx.InvalidURL, httpx.UnsupportedProtocol) as exc:
             raise LLMError("Err: API_BASE_URL", "Проверьте адрес API в .env.") from exc
         except httpx.HTTPError as exc:
-            raise LLMError("Err: network", type(exc).__name__) from exc
+            raise LLMError("Err: network", type(exc).__name__, temporary=True) from exc
         except UnicodeEncodeError as exc:
             raise LLMError("Err: API_KEY", "В ключе есть недопустимые символы.") from exc
 
@@ -103,16 +128,25 @@ class LLMClient:
             retry_after = (
                 parse_retry_after(response.headers.get("retry-after")) if response.status_code == 429 else 0
             )
-            raise LLMError(f"Err: {response.status_code}", self._error_detail(response), retry_after)
+            raise LLMError(
+                f"Err: {response.status_code}",
+                self._error_detail(response),
+                retry_after,
+                # Groq отвечает 400 json_validate_failed, если модель сбилась с формата.
+                temporary=response.status_code >= 500 or "json_validate_failed" in response.text,
+                truncated="max completion tokens reached" in response.text,
+            )
         try:
             data = response.json()
+            self.usage = str(data.get("usage") or "")
             text, limited = (
                 self._parse_gemini(data) if api.provider == "gemini" else self._parse_openai(data)
             )
         except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
             raise LLMError("Err: bad response", "Ответ сервера не похож на формат выбранного API.") from exc
-        if not text.strip() and limited:
-            raise LLMError("Err: token limit", "Модель израсходовала max_tokens. Увеличьте llm.max_tokens.")
+        # Оборванный список номеров или JSON хуже ошибки: он выглядит как готовый ответ.
+        if limited and (mode == "digit" or not text.strip()):
+            raise LLMError("Err: token limit", "Модели не хватило предела токенов ответа.", truncated=True)
         return make_answer(text, mode)
 
     async def close(self) -> None:
@@ -160,6 +194,8 @@ class LLMClient:
             body["temperature"] = self._options["temperature"]
         if max_tokens:
             body["max_completion_tokens" if groq else self._options["max_tokens_param"]] = max_tokens
+        if groq and mode == "digit":
+            body["response_format"] = {"type": "json_object"}
         if groq:
             # chat_template_kwargs Groq отклоняет с ошибкой 400, рассуждения задаёт только этот параметр.
             effort = self._options["reasoning_effort"] or "none"

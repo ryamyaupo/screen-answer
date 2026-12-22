@@ -11,9 +11,9 @@ import sys
 import threading
 import time
 
-from PyQt6.QtCore import QObject, QTimer, pyqtSignal
+from PyQt6.QtCore import QDir, QLockFile, QObject, QTimer, pyqtSignal
 from PyQt6.QtGui import QGuiApplication
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QMessageBox
 
 import capture
 from config import ANSWER_MODES, CONFIG_PATH, DEBUG_DIR, load_api_settings, load_config
@@ -24,6 +24,9 @@ from ui_bar import AnswerBar
 
 log = logging.getLogger("screen_answer")
 NOTICE_MS = 2500
+MAX_ATTEMPTS = 3
+MAX_AUTO_WAIT_SEC = 60  # дольше этого лимит Groq не пережидается, а показывается
+RETRY_DELAY_SEC = 1.5
 HIDE_DELAY_SEC = 0.08  # время, за которое бар и рамка исчезают с экрана
 
 
@@ -61,6 +64,7 @@ class Worker(threading.Thread):
 class App(QObject):
     # Первый аргумент — номер запроса: ответы на отменённые запросы отбрасываются.
     captured = pyqtSignal(int)
+    waiting = pyqtSignal(int, float)
     answered = pyqtSignal(int, object)
     failed = pyqtSignal(int, str, str, float)
 
@@ -101,6 +105,7 @@ class App(QObject):
         self.hotkeys = HotkeyManager(self.config["hotkeys"])
 
         self.captured.connect(self._on_captured)
+        self.waiting.connect(self._on_waiting)
         self.answered.connect(self._on_answered)
         self.failed.connect(self._on_failed)
         self.selector.selected.connect(self.start_request)
@@ -161,11 +166,14 @@ class App(QObject):
             return
         options = self.config["capture"]
         try:
-            self.start_request(capture.cursor_rect(options["cursor_radius_x"], options["cursor_radius_y"]))
+            self.start_request(
+                capture.cursor_rect(options["cursor_radius_x"], options["cursor_radius_y"]),
+                capture.cursor_pos(),
+            )
         except capture.CaptureError as exc:
             self._status("error", str(exc), str(exc))
 
-    def start_request(self, rect: capture.Rect) -> None:
+    def start_request(self, rect: capture.Rect, marker: tuple[int, int] | None = None) -> None:
         if not self._can_send():
             return
         self._notice_timer.stop()
@@ -176,19 +184,48 @@ class App(QObject):
         self.bar.hide_bar()  # чтобы бар не попал в снимок
         self.tray.set_state("loading", "...")
         self._request_mode = self.mode
-        self._future = self.worker.submit(self._process(self.request_id, rect, self.mode))
+        self._future = self.worker.submit(self._process(self.request_id, rect, self.mode, marker))
 
-    async def _process(self, number: int, rect: capture.Rect, mode: str) -> None:
+    async def _ask(self, number: int, image: bytes, mime: str, mode: str) -> Answer:
+        """Запрос с повторами того же снимка: после лимита, временного сбоя или обрыва рассуждений."""
+        effort = None
+        for attempt in range(MAX_ATTEMPTS):
+            try:
+                return await self.client.ask(image, mime, mode, effort)
+            except LLMError as exc:
+                if attempt == MAX_ATTEMPTS - 1:
+                    raise
+                if 0 < exc.retry_after <= MAX_AUTO_WAIT_SEC:
+                    delay = exc.retry_after + 0.5
+                    self.waiting.emit(number, delay)
+                elif exc.truncated and effort is None:
+                    effort, delay = "none", 0  # не хватило токенов на рассуждения: спросить без них
+                elif exc.temporary:
+                    delay = RETRY_DELAY_SEC
+                else:
+                    raise
+                log.warning("%s, повтор через %.1f с", exc, delay)
+            await asyncio.sleep(delay)
+        raise AssertionError("недостижимо")
+
+    async def _process(
+        self, number: int, rect: capture.Rect, mode: str, marker: tuple[int, int] | None
+    ) -> None:
         options = self.config["capture"]
         try:
             self.client.check()
             await asyncio.sleep(HIDE_DELAY_SEC)
             image, mime = await asyncio.to_thread(
-                capture.grab, rect, options["max_width"], str(options["format"]), options["jpeg_quality"]
+                capture.grab,
+                rect,
+                options["max_width"],
+                str(options["format"]),
+                options["jpeg_quality"],
+                marker,
             )
             self.captured.emit(number)
             started = time.monotonic()
-            answer = await self.client.ask(image, mime, mode)
+            answer = await self._ask(number, image, mime, mode)
             if self.debug:
                 self._save_debug(image, mime, answer, time.monotonic() - started)
             self.answered.emit(number, answer)
@@ -204,7 +241,7 @@ class App(QObject):
     def _save_debug(self, image: bytes, mime: str, answer: Answer, seconds: float) -> None:
         name = time.strftime("%Y%m%d-%H%M%S") + (".png" if mime == "image/png" else ".jpg")
         (DEBUG_DIR / name).write_bytes(image)
-        log.debug("%s, %.1f с, ответ: %s. %s", name, seconds, answer.full, self.client.limits)
+        log.debug("%s, %.1f с, ответ: %s. %s", name, seconds, answer.raw or answer.full, self.client.usage)
 
     def toggle_bar(self) -> None:
         if self.bar.isVisible():
@@ -274,6 +311,14 @@ class App(QObject):
             self._next_allowed = time.monotonic() + self.config["cooldown_sec"]
             self._status("loading", "...", "...")
 
+    def _on_waiting(self, number: int, seconds: float) -> None:
+        if number == self.request_id:
+            self._next_allowed = max(
+                self._next_allowed, time.monotonic() + seconds + self.config["cooldown_sec"]
+            )
+            text = f"Лимит, повтор через {math.ceil(seconds)} с"
+            self._status("loading", text, text)
+
     def _on_answered(self, number: int, answer: Answer) -> None:
         if number == self.request_id:
             self._future = None
@@ -326,6 +371,12 @@ def main() -> int:
         return 1
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
+    # Вторая копия осталась бы без горячих клавиш. Замок упавшей программы снимается сам.
+    lock = QLockFile(QDir.temp().filePath("screen-answer.lock"))
+    lock.setStaleLockTime(0)
+    if not lock.tryLock(100):
+        QMessageBox.information(None, "Screen Answer", "Программа уже запущена. Иконка — возле часов.")
+        return 1
     controller = App()
     app.aboutToQuit.connect(controller.shutdown)
     # Пустой таймер даёт Python обработать Ctrl+C в консоли, пока работает цикл Qt.

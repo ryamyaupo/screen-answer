@@ -12,7 +12,7 @@ import io
 from ctypes import wintypes
 
 import mss
-from PIL import Image
+from PIL import Image, ImageDraw
 from PyQt6.QtCore import QObject, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QGuiApplication, QPainter, QPen
 from PyQt6.QtWidgets import QWidget
@@ -104,8 +104,17 @@ def window_rect(hwnd: int | None) -> Rect:
     return rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
 
 
-def grab(rect: Rect, max_width: int = 0, fmt: str = "jpeg", quality: int = 85) -> tuple[bytes, str]:
-    """Снимает область и возвращает (байты, MIME-тип). На диск ничего не пишет."""
+def grab(
+    rect: Rect,
+    max_width: int = 0,
+    fmt: str = "jpeg",
+    quality: int = 85,
+    marker: tuple[int, int] | None = None,
+) -> tuple[bytes, str]:
+    """Снимает область и возвращает (байты, MIME-тип). На диск ничего не пишет.
+
+    marker — точка экрана, которую нужно обвести кольцом, чтобы модель знала место курсора.
+    """
     dwmapi.DwmFlush()  # дождаться кадра, в котором рамка и бар уже скрыты
     try:
         with mss.mss() as screen:
@@ -120,6 +129,10 @@ def grab(rect: Rect, max_width: int = 0, fmt: str = "jpeg", quality: int = 85) -
             image = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
     except mss.exception.ScreenShotError as exc:
         raise CaptureError("Err: capture") from exc
+    if marker:
+        x, y = marker[0] - left, marker[1] - top
+        # Кольцо пустое внутри, чтобы не закрывать текст под курсором.
+        ImageDraw.Draw(image).ellipse((x - 16, y - 16, x + 16, y + 16), outline=(255, 0, 170), width=3)
     if max_width and image.width > max_width:
         height = max(1, round(image.height * max_width / image.width))
         image = image.resize((int(max_width), height), Image.Resampling.LANCZOS)
