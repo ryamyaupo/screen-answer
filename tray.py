@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from PyQt6.QtCore import QObject, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QIcon, QPainter, QPixmap
+from PyQt6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
 from PyQt6.QtWidgets import QMenu, QSystemTrayIcon
 
 COLORS = {
@@ -15,19 +15,42 @@ COLORS = {
     "2": "#F1C40F",
     "3": "#E74C3C",
     "4": "#9B59B6",
+    "5": "#FFFFFF",
+    "6": "#FF7EB6",
+    "7": "#00CEC9",
+    "8": "#8D5524",
 }
+OTHER_COLOR = "#FFFFFF"  # варианты 9 и дальше различаются числом на иконке
 MODE_NAMES = {"digit": "цифра", "short": "краткий", "detailed": "подробный"}
 TOOLTIP_LIMIT = 127  # предел Windows в единицах UTF-16
 
 
 def make_icon(state: str) -> QIcon:
+    """Состояние, номер варианта ("6") или несколько номеров ("1, 3")."""
+    parts = state.split(", ")
+    colors = [QColor(COLORS.get(part, OTHER_COLOR)) for part in parts]
     pixmap = QPixmap(32, 32)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(QColor(COLORS[state]))
-    painter.drawEllipse(2, 2, 28, 28)
+    if len(parts) == 1:
+        painter.setBrush(colors[0])
+        painter.drawEllipse(2, 2, 28, 28)
+        if state.isdigit() and state != "0":
+            font = QFont("Segoe UI")
+            font.setBold(True)
+            font.setPixelSize(21 if len(state) == 1 else 17)
+            painter.setFont(font)
+            painter.setPen(QColor("black" if colors[0].lightness() > 110 else "white"))
+            painter.drawText(pixmap.rect(), Qt.AlignmentFlag.AlignCenter, state)
+    else:
+        # Несколько ответов: сектор своего цвета на каждый, по часовой стрелке сверху.
+        full = 360 * 16
+        for index, color in enumerate(colors):
+            start, end = full * index // len(colors), full * (index + 1) // len(colors)
+            painter.setBrush(color)
+            painter.drawPie(2, 2, 28, 28, 90 * 16 - end, end - start)
     painter.end()
     return QIcon(pixmap)
 
@@ -66,6 +89,8 @@ class Tray(QObject):
             self._icon.show()
 
     def set_state(self, state: str, text: str) -> None:
+        if state not in self._icons:
+            self._icons[state] = make_icon(state)
         self._icon.setIcon(self._icons[state])
         self._icon.setToolTip(fit_tooltip(text))
 

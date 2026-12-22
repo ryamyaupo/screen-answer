@@ -26,6 +26,22 @@ user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
 user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 dwmapi.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
 
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+user32.MonitorFromPoint.restype = wintypes.HMONITOR
+user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
+
+MONITOR_DEFAULTTONEAREST = 2
 DWMWA_EXTENDED_FRAME_BOUNDS = 9
 MIN_SIZE = 6
 
@@ -44,6 +60,27 @@ def cursor_pos() -> tuple[int, int]:
 
 def rect_from_points(a: tuple[int, int], b: tuple[int, int]) -> Rect:
     return min(a[0], b[0]), min(a[1], b[1]), abs(a[0] - b[0]), abs(a[1] - b[1])
+
+
+def fit_around(point: tuple[int, int], radius: tuple[int, int], area: Rect) -> Rect:
+    """Прямоугольник вокруг точки. У края экрана сдвигается внутрь, а не обрезается."""
+    width = min(max(MIN_SIZE, 2 * radius[0]), area[2])
+    height = min(max(MIN_SIZE, 2 * radius[1]), area[3])
+    left = min(max(point[0] - width // 2, area[0]), area[0] + area[2] - width)
+    top = min(max(point[1] - height // 2, area[1]), area[1] + area[3] - height)
+    return left, top, width, height
+
+
+def cursor_rect(radius_x: float, radius_y: float) -> Rect:
+    """Область вокруг курсора в пределах его монитора."""
+    point = cursor_pos()
+    info = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
+    monitor = user32.MonitorFromPoint(wintypes.POINT(*point), MONITOR_DEFAULTTONEAREST)
+    if not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+        raise CaptureError("Err: no monitor")
+    box = info.rcMonitor
+    area = (box.left, box.top, box.right - box.left, box.bottom - box.top)
+    return fit_around(point, (int(radius_x), int(radius_y)), area)
 
 
 def foreground_window() -> int | None:

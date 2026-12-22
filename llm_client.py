@@ -35,13 +35,24 @@ def parse_retry_after(value: str | None) -> float:
     return seconds if math.isfinite(seconds) and seconds > 0 else 0
 
 
+MAX_OPTION = 20
+# Первый список чисел в ответе: "1, 3", "2 и 4", "6". Числа из пояснения после него не берутся.
+OPTIONS = re.compile(r"(?<!\d)\d{1,2}(?!\d)(?:(?:\s*[,;]\s*|\s+(?:и|and)\s+|\s+)\d{1,2}(?!\d))*")
+
+
+def parse_options(text: str) -> str:
+    """Номера верных вариантов через запятую или "0", если их нет."""
+    match = OPTIONS.search(text)
+    numbers = {int(n) for n in re.findall(r"\d+", match.group())} if match else set()
+    return ", ".join(str(n) for n in sorted(numbers) if 1 <= n <= MAX_OPTION) or "0"
+
+
 def make_answer(text: str, mode: str) -> Answer:
     # Некоторые локальные модели присылают рассуждения прямо в тексте ответа.
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
     if mode == "digit":
-        match = re.search(r"(?<!\d)[0-4](?!\d)", text)  # "10" — не вариант 1
-        digit = match.group() if match else "0"
-        return Answer(short=digit, full=digit)
+        options = parse_options(text)
+        return Answer(short=options, full=options)
     if not text:
         raise LLMError("Err: empty answer")
     source = text.splitlines()[0] if mode == "detailed" else text

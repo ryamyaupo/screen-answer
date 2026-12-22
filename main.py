@@ -89,6 +89,9 @@ class App(QObject):
         self._notice_timer.setSingleShot(True)
         self._notice_timer.timeout.connect(self._end_notice)
         self._hide_after_notice = False
+        self._reset_timer = QTimer(self)
+        self._reset_timer.setSingleShot(True)
+        self._reset_timer.timeout.connect(self._reset_indicator)
 
         self.client = LLMClient(load_api_settings(), self.config["llm"])
         self.worker = Worker()
@@ -124,6 +127,7 @@ class App(QObject):
         {
             "capture_region": self.capture_region,
             "capture_window": self.capture_window,
+            "capture_cursor": self.capture_cursor,
             "toggle_bar": self.toggle_bar,
             "copy_answer": self.copy_answer,
             "toggle_full": self.toggle_full,
@@ -152,10 +156,20 @@ class App(QObject):
         except capture.CaptureError as exc:
             self._status("error", str(exc), str(exc))
 
+    def capture_cursor(self) -> None:
+        if self.selector.is_active() or not self._can_send():
+            return
+        options = self.config["capture"]
+        try:
+            self.start_request(capture.cursor_rect(options["cursor_radius_x"], options["cursor_radius_y"]))
+        except capture.CaptureError as exc:
+            self._status("error", str(exc), str(exc))
+
     def start_request(self, rect: capture.Rect) -> None:
         if not self._can_send():
             return
         self._notice_timer.stop()
+        self._reset_timer.stop()
         self.request_id += 1
         self.answer = None
         self.expanded = False
@@ -266,6 +280,7 @@ class App(QObject):
             self.answer = answer
             state = answer.short if self._request_mode == "digit" else "done"
             self._status(state, answer.short, answer.full)
+            self._start_reset()
 
     def _on_failed(self, number: int, status: str, detail: str, retry_after: float) -> None:
         if number == self.request_id:
@@ -276,6 +291,22 @@ class App(QObject):
             # Подробности ошибки открываются так же, как полный ответ.
             self.answer = Answer(status, f"{status}\n{detail}" if detail else status)
             self._status("error", status, self.answer.full)
+            self._start_reset()
+
+    def _start_reset(self) -> None:
+        seconds = float(self.config["bar"]["auto_hide_sec"])
+        if seconds > 0:
+            self._reset_timer.start(int(seconds * 1000))
+
+    def _reset_indicator(self) -> None:
+        """Убирает ответ и с иконки. Пока бар открыт или идёт сообщение о паузе — ждёт."""
+        if self.bar.isVisible() or self._notice_timer.isActive():
+            self._reset_timer.start(300)
+            return
+        self._last = ("idle", "Готов", "Готов")
+        self._update_tray()
+        self.bar.set_content("Готов", "Готов", False)
+        self.expanded = False
 
     def shutdown(self) -> None:
         if self._stopped:
