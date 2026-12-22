@@ -24,6 +24,7 @@ from ui_bar import AnswerBar
 
 log = logging.getLogger("screen_answer")
 NOTICE_MS = 2500
+WAIT_MARK = "X"  # пауза или лимит; срок виден в подсказке иконки
 MAX_ATTEMPTS = 3
 MAX_AUTO_WAIT_SEC = 60  # дольше этого лимит Groq не пережидается, а показывается
 RETRY_DELAY_SEC = 1.5
@@ -293,7 +294,7 @@ class App(QObject):
             self._hide_after_notice = not self.bar.isVisible()
         self.tray.set_state(self._last[0], text)
         if self.show_bar:
-            self.bar.set_content(text, text, False)
+            self.bar.set_content(WAIT_MARK, WAIT_MARK, False)
             self.bar.show_bar(auto_hide=False)
         self._notice_timer.start(NOTICE_MS)
 
@@ -316,8 +317,8 @@ class App(QObject):
             self._next_allowed = max(
                 self._next_allowed, time.monotonic() + seconds + self.config["cooldown_sec"]
             )
-            text = f"Лимит, повтор через {math.ceil(seconds)} с"
-            self._status("loading", text, text)
+            self._status("loading", WAIT_MARK, WAIT_MARK)
+            self.tray.set_state("loading", f"Лимит, повтор через {math.ceil(seconds)} с")
 
     def _on_answered(self, number: int, answer: Answer) -> None:
         if number == self.request_id:

@@ -5,7 +5,7 @@ from PyQt6.QtCore import QPoint, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QGuiApplication, QPainter
 from PyQt6.QtWidgets import QFrame, QLabel, QScrollArea, QVBoxLayout, QWidget
 
-PADDING = 12
+PADDING = 6
 
 
 class AnswerBar(QWidget):
@@ -30,9 +30,13 @@ class AnswerBar(QWidget):
         self._background = QColor(options["background_color"])
         if not self._background.isValid():
             self._background = QColor("#1E1E1E")
-        self._background.setAlphaF(min(1.0, max(0.05, float(options["opacity"]))))
+        # Альфа не меньше 1 из 255: фон не виден, но клики по бару не проваливаются в окно под ним.
+        self._background.setAlpha(max(1, min(255, round(float(options["opacity"]) * 255))))
         text_color = QColor(options["font_color"])
-        color = text_color.name() if text_color.isValid() else "#F2F2F2"
+        if not text_color.isValid():
+            text_color = QColor("#808080")
+        alpha = min(1.0, max(0.05, float(options["text_opacity"])))
+        color = f"rgba({text_color.red()}, {text_color.green()}, {text_color.blue()}, {round(alpha * 255)})"
         style = f"color: {color}; background: transparent; font-size: {int(options['font_size'])}px;"
 
         self._line = QLabel()
@@ -96,9 +100,9 @@ class AnswerBar(QWidget):
         if screen is None:
             return
         area = screen.availableGeometry()  # без панели задач
-        max_width = max(80, min(int(options["max_width"]), area.width()))
+        max_width = max(40, min(int(options["max_width"]), area.width()))
         inner = max_width - 2 * PADDING
-        line_height = max(16, int(options["height"]))
+        line_height = max(12, int(options["height"]))
 
         self._line.setVisible(not self._expanded)
         self._scroll.setVisible(self._expanded)

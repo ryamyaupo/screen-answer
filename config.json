@@ -34,13 +34,14 @@
     "position": "bottom_right",
     "offset_x": 12,
     "offset_y": 8,
-    "height": 30,
+    "height": 18,
     "max_width": 520,
     "max_expanded_height": 260,
-    "opacity": 0.85,
+    "opacity": 0,
+    "text_opacity": 0.45,
     "background_color": "#1E1E1E",
-    "font_color": "#F2F2F2",
-    "font_size": 13,
+    "font_color": "#808080",
+    "font_size": 11,
     "auto_hide_sec": 5
   },
   "debug_mode": false
