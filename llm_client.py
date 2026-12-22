@@ -161,8 +161,11 @@ class LLMClient:
         if max_tokens:
             body["max_completion_tokens" if groq else self._options["max_tokens_param"]] = max_tokens
         if groq:
-            # Отключает thinking. chat_template_kwargs Groq отклоняет с ошибкой 400.
-            body["reasoning_effort"] = "none"
+            # chat_template_kwargs Groq отклоняет с ошибкой 400, рассуждения задаёт только этот параметр.
+            effort = self._options["reasoning_effort"] or "none"
+            body["reasoning_effort"] = effort
+            if effort != "none":
+                body["reasoning_format"] = "hidden"  # в ответ приходит только итог
         body.update(self._options["extra_body"])
         return url, {"Authorization": f"Bearer {self._api.api_key}"}, body
 
