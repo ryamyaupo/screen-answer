@@ -1,0 +1,309 @@
+"""Точка входа: связывает хоткеи, захват, модель и интерфейс."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import math
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+from PyQt6.QtCore import QObject, QTimer, pyqtSignal
+from PyQt6.QtGui import QGuiApplication
+from PyQt6.QtWidgets import QApplication
+
+import capture
+from config import ANSWER_MODES, CONFIG_PATH, DEBUG_DIR, load_api_settings, load_config
+from hotkeys import HotkeyManager
+from llm_client import Answer, LLMClient, LLMError
+from tray import Tray
+from ui_bar import AnswerBar
+
+log = logging.getLogger("screen_answer")
+NOTICE_MS = 2500
+HIDE_DELAY_SEC = 0.08  # время, за которое бар и рамка исчезают с экрана
+
+
+class Worker(threading.Thread):
+    """Фоновый поток с циклом asyncio: захват, сжатие и сеть."""
+
+    def __init__(self):
+        super().__init__(name="worker", daemon=True)
+        self.loop = asyncio.new_event_loop()
+
+    def run(self) -> None:
+        asyncio.set_event_loop(self.loop)
+        self.loop.run_forever()
+        self.loop.close()
+
+    def submit(self, coroutine):
+        return asyncio.run_coroutine_threadsafe(coroutine, self.loop)
+
+    def stop(self, cleanup) -> None:
+        async def finish():
+            tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await cleanup()
+
+        try:
+            self.submit(finish()).result(3)
+        except Exception:
+            log.debug("Ошибка при остановке", exc_info=True)
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.join(2)
+
+
+class App(QObject):
+    # Первый аргумент — номер запроса: ответы на отменённые запросы отбрасываются.
+    captured = pyqtSignal(int)
+    answered = pyqtSignal(int, object)
+    failed = pyqtSignal(int, str, str, float)
+
+    def __init__(self):
+        super().__init__()
+        self.config, config_error = load_config()
+        self.debug = self.config["debug_mode"] is True
+        if self.debug:
+            DEBUG_DIR.mkdir(exist_ok=True)
+            handler = logging.FileHandler(DEBUG_DIR / "debug.log", encoding="utf-8")
+            handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+            log.addHandler(handler)
+            log.setLevel(logging.DEBUG)
+
+        self.mode = self.config["answer_mode"]
+        self.show_bar = self.config["display_mode"] in ("bar", "both")
+        self.answer: Answer | None = None
+        self.expanded = False
+        self.request_id = 0
+        self._request_mode = self.mode
+        self._future = None
+        self._stopped = False
+        self._next_allowed = 0.0  # время time.monotonic(), раньше которого запрос не уйдёт
+        self._last = ("idle", "Готов", "Готов")
+        self._notice_timer = QTimer(self)
+        self._notice_timer.setSingleShot(True)
+        self._notice_timer.timeout.connect(self._end_notice)
+        self._hide_after_notice = False
+
+        self.client = LLMClient(load_api_settings(), self.config["llm"])
+        self.worker = Worker()
+        self.bar = AnswerBar(self.config["bar"])
+        self.tray = Tray(self.config["display_mode"] in ("tray", "both"), self.mode)
+        self.selector = capture.RegionSelector()
+        self.hotkeys = HotkeyManager(self.config["hotkeys"])
+
+        self.captured.connect(self._on_captured)
+        self.answered.connect(self._on_answered)
+        self.failed.connect(self._on_failed)
+        self.selector.selected.connect(self.start_request)
+        self.bar.clicked.connect(self.toggle_full)
+        self.bar.menu_requested.connect(self.tray.menu.popup)
+        self.tray.toggle_bar.connect(self.toggle_bar)
+        self.tray.toggle_mode.connect(self.toggle_mode)
+        self.tray.copy_answer.connect(self.copy_answer)
+        self.tray.open_config.connect(self.open_config)
+        self.tray.quit_requested.connect(QApplication.quit)
+        self.hotkeys.triggered.connect(self._on_hotkey)
+        self.hotkeys.failed.connect(lambda text: self._status("error", text, text))
+
+        self.worker.start()
+        self.hotkeys.start()
+        if config_error:
+            self._status("error", config_error, config_error)
+        else:
+            self._status("idle", "Готов", "Готов")
+
+    # --- команды ---
+
+    def _on_hotkey(self, action: str) -> None:
+        {
+            "capture_region": self.capture_region,
+            "capture_window": self.capture_window,
+            "toggle_bar": self.toggle_bar,
+            "copy_answer": self.copy_answer,
+            "toggle_full": self.toggle_full,
+        }.get(action, lambda: None)()
+
+    def _can_send(self) -> bool:
+        """Не даёт отправить второй запрос во время первого и раньше паузы."""
+        if self._future is not None:
+            return False
+        wait = self._next_allowed - time.monotonic()
+        if wait > 0:
+            self._notice(f"Пауза: {math.ceil(wait)} с")
+            return False
+        return True
+
+    def capture_region(self) -> None:
+        # Проверка до выделения, чтобы не обводить область впустую.
+        if self._can_send():
+            self.selector.open()
+
+    def capture_window(self) -> None:
+        if self.selector.is_active() or not self._can_send():
+            return
+        try:
+            self.start_request(capture.window_rect(capture.foreground_window()))
+        except capture.CaptureError as exc:
+            self._status("error", str(exc), str(exc))
+
+    def start_request(self, rect: capture.Rect) -> None:
+        if not self._can_send():
+            return
+        self._notice_timer.stop()
+        self.request_id += 1
+        self.answer = None
+        self.expanded = False
+        self.bar.hide_bar()  # чтобы бар не попал в снимок
+        self.tray.set_state("loading", "...")
+        self._request_mode = self.mode
+        self._future = self.worker.submit(self._process(self.request_id, rect, self.mode))
+
+    async def _process(self, number: int, rect: capture.Rect, mode: str) -> None:
+        options = self.config["capture"]
+        try:
+            self.client.check()
+            await asyncio.sleep(HIDE_DELAY_SEC)
+            image, mime = await asyncio.to_thread(
+                capture.grab, rect, options["max_width"], str(options["format"]), options["jpeg_quality"]
+            )
+            self.captured.emit(number)
+            started = time.monotonic()
+            answer = await self.client.ask(image, mime, mode)
+            if self.debug:
+                self._save_debug(image, mime, answer, time.monotonic() - started)
+            self.answered.emit(number, answer)
+        except capture.CaptureError as exc:
+            self.failed.emit(number, str(exc), "", 0)
+        except LLMError as exc:
+            log.warning("%s %s", exc, exc.detail)
+            self.failed.emit(number, str(exc), exc.detail, exc.retry_after)
+        except Exception as exc:  # программа в трее не должна падать молча
+            log.exception("Непредвиденная ошибка")
+            self.failed.emit(number, "Err: internal", type(exc).__name__, 0)
+
+    def _save_debug(self, image: bytes, mime: str, answer: Answer, seconds: float) -> None:
+        name = time.strftime("%Y%m%d-%H%M%S") + (".png" if mime == "image/png" else ".jpg")
+        (DEBUG_DIR / name).write_bytes(image)
+        log.debug("%s, %.1f с, ответ: %s. %s", name, seconds, answer.full, self.client.limits)
+
+    def toggle_bar(self) -> None:
+        if self.bar.isVisible():
+            self.bar.hide_bar()
+        else:
+            self.bar.show_bar(auto_hide=False)  # открыли вручную — закроют тоже вручную
+
+    def toggle_full(self) -> None:
+        if self.answer is None:
+            return
+        self.expanded = not self.expanded
+        self.bar.set_content(self.answer.short, self.answer.full, self.expanded)
+        self.bar.show_bar(auto_hide=not self.expanded)
+
+    def toggle_mode(self) -> None:
+        self.mode = ANSWER_MODES[(ANSWER_MODES.index(self.mode) + 1) % len(ANSWER_MODES)]
+        self.tray.set_mode(self.mode)
+
+    def copy_answer(self) -> None:
+        if self.answer is not None:
+            text = self.answer.full if self.expanded else self.answer.short
+            QGuiApplication.clipboard().setText(text)
+
+    def open_config(self) -> None:
+        try:
+            os.startfile(CONFIG_PATH)
+        except OSError:
+            subprocess.Popen(["notepad.exe", str(CONFIG_PATH)])
+
+    # --- результаты ---
+
+    def _status(self, state: str, short: str, full: str) -> None:
+        self._notice_timer.stop()
+        self._last = (state, short, full)
+        self._update_tray()
+        self.bar.set_content(short, full, self.expanded)
+        if self.show_bar:
+            self.bar.show_bar(auto_hide=state != "loading")
+
+    def _update_tray(self) -> None:
+        state, short, _ = self._last
+        # С готовой цифрой подсказка содержит только её; остаток лимитов виден при ошибке и в логе.
+        limits = self.client.limits if state == "error" else ""
+        self.tray.set_state(state, "\n".join(filter(None, (short, limits))))
+
+    def _notice(self, text: str) -> None:
+        """Короткое сообщение, после которого возвращается прежний ответ."""
+        if not self._notice_timer.isActive():
+            self._hide_after_notice = not self.bar.isVisible()
+        self.tray.set_state(self._last[0], text)
+        if self.show_bar:
+            self.bar.set_content(text, text, False)
+            self.bar.show_bar(auto_hide=False)
+        self._notice_timer.start(NOTICE_MS)
+
+    def _end_notice(self) -> None:
+        self._update_tray()
+        self.bar.set_content(self._last[1], self._last[2], self.expanded)
+        if self.bar.isVisible():
+            if self._hide_after_notice:
+                self.bar.hide_bar()
+            else:
+                self.bar.show_bar(auto_hide=not self.expanded)
+
+    def _on_captured(self, number: int) -> None:
+        if number == self.request_id:
+            self._next_allowed = time.monotonic() + self.config["cooldown_sec"]
+            self._status("loading", "...", "...")
+
+    def _on_answered(self, number: int, answer: Answer) -> None:
+        if number == self.request_id:
+            self._future = None
+            self.answer = answer
+            state = answer.short if self._request_mode == "digit" else "done"
+            self._status(state, answer.short, answer.full)
+
+    def _on_failed(self, number: int, status: str, detail: str, retry_after: float) -> None:
+        if number == self.request_id:
+            self._future = None
+            if retry_after:
+                self._next_allowed = max(self._next_allowed, time.monotonic() + retry_after)
+                status += f", пауза {math.ceil(retry_after)} с"
+            # Подробности ошибки открываются так же, как полный ответ.
+            self.answer = Answer(status, f"{status}\n{detail}" if detail else status)
+            self._status("error", status, self.answer.full)
+
+    def shutdown(self) -> None:
+        if self._stopped:
+            return
+        self._stopped = True
+        self.request_id += 1
+        self.hotkeys.stop()
+        self.selector.cancel()
+        self.worker.stop(self.client.close)
+        self.bar.hide_bar()
+        self.tray.hide()
+
+
+def main() -> int:
+    if sys.platform != "win32":
+        print("Программа работает только в Windows 10/11.")
+        return 1
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    controller = App()
+    app.aboutToQuit.connect(controller.shutdown)
+    # Пустой таймер даёт Python обработать Ctrl+C в консоли, пока работает цикл Qt.
+    signal.signal(signal.SIGINT, lambda *_: app.quit())
+    pulse = QTimer()
+    pulse.timeout.connect(lambda: None)
+    pulse.start(300)
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,5 @@
+PyQt6~=6.12.2
+mss~=10.2
+Pillow~=13.0
+httpx~=0.29.0
+python-dotenv~=1.2

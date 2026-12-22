@@ -1,0 +1,213 @@
+"""Запрос к Vision-модели: Groq, другой OpenAI-совместимый API или Gemini."""
+from __future__ import annotations
+
+import asyncio
+import base64
+import math
+import re
+from dataclasses import dataclass
+
+import httpx
+
+from config import ApiSettings
+
+
+class LLMError(Exception):
+    """str(exc) — короткий статус для бара, detail — подробности для полного вида."""
+
+    def __init__(self, status: str, detail: str = "", retry_after: float = 0):
+        super().__init__(status)
+        self.detail = detail
+        self.retry_after = retry_after
+
+
+@dataclass
+class Answer:
+    short: str
+    full: str
+
+
+def parse_retry_after(value: str | None) -> float:
+    try:
+        seconds = float(value or "")
+    except ValueError:
+        return 0
+    return seconds if math.isfinite(seconds) and seconds > 0 else 0
+
+
+def make_answer(text: str, mode: str) -> Answer:
+    # Некоторые локальные модели присылают рассуждения прямо в тексте ответа.
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    if mode == "digit":
+        match = re.search(r"(?<!\d)[0-4](?!\d)", text)  # "10" — не вариант 1
+        digit = match.group() if match else "0"
+        return Answer(short=digit, full=digit)
+    if not text:
+        raise LLMError("Err: empty answer")
+    source = text.splitlines()[0] if mode == "detailed" else text
+    return Answer(short=" ".join(source.split()), full=text)
+
+
+class LLMClient:
+    def __init__(self, api: ApiSettings, options: dict):
+        self._api = api
+        self._options = options
+        self._http: httpx.AsyncClient | None = None
+        self.limits = ""  # остаток лимитов из последнего ответа
+
+    def check(self) -> None:
+        """Проверка настроек до снимка экрана: без ключа снимать нечего."""
+        api = self._api
+        if api.provider not in ("groq", "openai_compatible", "gemini"):
+            raise LLMError("Err: API_PROVIDER", "Допустимо: groq, openai_compatible или gemini.")
+        if not api.api_key:
+            name = "GROQ_API_KEY" if api.provider == "groq" else "API_KEY"
+            raise LLMError(f"Err: no {name}", f"Заполните {name} в файле .env и перезапустите программу.")
+        if not api.model:
+            raise LLMError("Err: no MODEL_NAME", "Заполните MODEL_NAME в файле .env и перезапустите программу.")
+
+    async def ask(self, image: bytes, mime: str, mode: str) -> Answer:
+        self.check()
+        api = self._api
+        encoded = base64.b64encode(image).decode("ascii")
+        build = self._gemini if api.provider == "gemini" else self._openai
+        url, headers, body = build(mode, encoded, mime)
+        try:
+            if self._http is None:
+                # Общий предел задаёт asyncio.timeout: таймауты httpx действуют на каждый этап отдельно.
+                self._http = httpx.AsyncClient(timeout=None)
+            async with asyncio.timeout(api.timeout):
+                response = await self._http.post(url, headers=headers, json=body)
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            raise LLMError("Err: timeout", f"Нет ответа за {api.timeout:g} с.") from exc
+        except (httpx.InvalidURL, httpx.UnsupportedProtocol) as exc:
+            raise LLMError("Err: API_BASE_URL", "Проверьте адрес API в .env.") from exc
+        except httpx.HTTPError as exc:
+            raise LLMError("Err: network", type(exc).__name__) from exc
+        except UnicodeEncodeError as exc:
+            raise LLMError("Err: API_KEY", "В ключе есть недопустимые символы.") from exc
+
+        self.limits = self._read_limits(response.headers)
+        if response.status_code != 200:
+            retry_after = (
+                parse_retry_after(response.headers.get("retry-after")) if response.status_code == 429 else 0
+            )
+            raise LLMError(f"Err: {response.status_code}", self._error_detail(response), retry_after)
+        try:
+            data = response.json()
+            text, limited = (
+                self._parse_gemini(data) if api.provider == "gemini" else self._parse_openai(data)
+            )
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+            raise LLMError("Err: bad response", "Ответ сервера не похож на формат выбранного API.") from exc
+        if not text.strip() and limited:
+            raise LLMError("Err: token limit", "Модель израсходовала max_tokens. Увеличьте llm.max_tokens.")
+        return make_answer(text, mode)
+
+    async def close(self) -> None:
+        if self._http is not None:
+            await self._http.aclose()
+            self._http = None
+
+    @staticmethod
+    def _read_limits(headers: httpx.Headers) -> str:
+        # У Groq запросы считаются за день, токены — за минуту.
+        requests = headers.get("x-ratelimit-remaining-requests", "")[:12]
+        tokens = headers.get("x-ratelimit-remaining-tokens", "")[:12]
+        parts = [f"запросов {requests}"] if requests else []
+        if tokens:
+            parts.append(f"токенов {tokens}")
+        return "Осталось: " + ", ".join(parts) if parts else ""
+
+    def _prompts(self, mode: str) -> tuple[str, str, int]:
+        options = self._options
+        if mode == "digit":
+            return options["system_prompt_digit"], options["user_prompt_digit"], options["max_tokens_digit"]
+        system = options["system_prompt_detailed" if mode == "detailed" else "system_prompt"]
+        return system, options["user_prompt"], options["max_tokens"]
+
+    def _openai(self, mode: str, encoded: str, mime: str) -> tuple[str, dict, dict]:
+        system, user, max_tokens = self._prompts(mode)
+        groq = self._api.provider == "groq"
+        url = self._api.base_url
+        if not url.endswith("/chat/completions"):
+            url += "/chat/completions"
+        body = {
+            "model": self._api.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": user},
+                        {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}},
+                    ],
+                },
+            ],
+        }
+        if self._options["temperature"] is not None:
+            body["temperature"] = self._options["temperature"]
+        if max_tokens:
+            body["max_completion_tokens" if groq else self._options["max_tokens_param"]] = max_tokens
+        if groq:
+            # Отключает thinking. chat_template_kwargs Groq отклоняет с ошибкой 400.
+            body["reasoning_effort"] = "none"
+        body.update(self._options["extra_body"])
+        return url, {"Authorization": f"Bearer {self._api.api_key}"}, body
+
+    def _gemini(self, mode: str, encoded: str, mime: str) -> tuple[str, dict, dict]:
+        system, user, max_tokens = self._prompts(mode)
+        model = self._api.model.removeprefix("models/")
+        generation = {}
+        if self._options["temperature"] is not None:
+            generation["temperature"] = self._options["temperature"]
+        if max_tokens:
+            generation["maxOutputTokens"] = max_tokens
+        body = {
+            "systemInstruction": {"parts": [{"text": system}]},
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"inlineData": {"mimeType": mime, "data": encoded}},
+                        {"text": user},
+                    ],
+                }
+            ],
+            "generationConfig": generation,
+        }
+        body.update(self._options["extra_body"])
+        # Ключ идёт в заголовке: из адреса он мог бы попасть в логи прокси.
+        return (
+            f"{self._api.base_url}/models/{model}:generateContent",
+            {"x-goog-api-key": self._api.api_key},
+            body,
+        )
+
+    @staticmethod
+    def _parse_openai(data: dict) -> tuple[str, bool]:
+        choice = data["choices"][0]
+        content = choice["message"].get("content") or ""
+        if isinstance(content, list):
+            content = "".join(part.get("text", "") for part in content)
+        return content, choice.get("finish_reason") == "length"
+
+    @staticmethod
+    def _parse_gemini(data: dict) -> tuple[str, bool]:
+        if not data.get("candidates"):
+            reason = data.get("promptFeedback", {}).get("blockReason", "нет вариантов ответа")
+            raise LLMError("Err: blocked", str(reason))
+        candidate = data["candidates"][0]
+        parts = candidate.get("content", {}).get("parts", [])
+        text = "".join(part.get("text", "") for part in parts if not part.get("thought"))
+        return text, candidate.get("finishReason") == "MAX_TOKENS"
+
+    def _error_detail(self, response: httpx.Response) -> str:
+        try:
+            data = response.json()
+            data = data[0] if isinstance(data, list) else data
+            error = data.get("error", data)
+            message = error.get("message", "") if isinstance(error, dict) else error
+        except (ValueError, IndexError, AttributeError):
+            message = ""
+        return str(message).replace(self._api.api_key, "***")[:500]

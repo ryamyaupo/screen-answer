@@ -1,0 +1,43 @@
+{
+  "display_mode": "both",
+  "answer_mode": "digit",
+  "cooldown_sec": 20,
+  "hotkeys": {
+    "capture_region": "Ctrl+Alt+S",
+    "capture_window": "Ctrl+Alt+A",
+    "toggle_bar": "Ctrl+Alt+H",
+    "copy_answer": "Ctrl+Alt+C",
+    "toggle_full": "Ctrl+Alt+E"
+  },
+  "capture": {
+    "max_width": 1280,
+    "format": "jpeg",
+    "jpeg_quality": 80
+  },
+  "llm": {
+    "system_prompt_digit": "Определи правильный вариант ответа на вопрос на скриншоте. Ответь СТРОГО одной цифрой: 1, 2, 3 или 4 — номер варианта по порядку. Если вариантов нет или определить не удалось, ответь 0. Без пояснений.",
+    "user_prompt_digit": "Верни только одну цифру от 0 до 4.",
+    "max_tokens_digit": 10,
+    "system_prompt": "Определи вопрос на скриншоте. Ответь максимально кратко и точно, на языке вопроса, без вступлений, пояснений и markdown-оформления. Для тестов с вариантами выведи только правильную букву/число и короткий текст варианта (до 60 символов). Для открытого вопроса — суть ответа в одно короткое предложение.",
+    "system_prompt_detailed": "Определи вопрос на скриншоте и ответь на языке вопроса, без markdown-оформления. Первая строка — только краткий ответ (до 60 символов). Затем пустая строка и понятное пояснение в 2–5 предложениях.",
+    "user_prompt": "Ответь на вопрос на этом изображении.",
+    "temperature": 0,
+    "max_tokens": 2000,
+    "max_tokens_param": "max_tokens",
+    "extra_body": {}
+  },
+  "bar": {
+    "position": "bottom_right",
+    "offset_x": 12,
+    "offset_y": 8,
+    "height": 30,
+    "max_width": 520,
+    "max_expanded_height": 260,
+    "opacity": 0.85,
+    "background_color": "#1E1E1E",
+    "font_color": "#F2F2F2",
+    "font_size": 13,
+    "auto_hide_sec": 15
+  },
+  "debug_mode": false
+}
