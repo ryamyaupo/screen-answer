@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import QApplication, QMessageBox
 import capture
 from config import ANSWER_MODES, CONFIG_PATH, DEBUG_DIR, load_api_settings, load_config
 from hotkeys import HotkeyManager
+from key_dialog import ask_key
 from llm_client import Answer, LLMClient, LLMError
 from tray import Tray
 from ui_bar import AnswerBar
@@ -25,7 +26,7 @@ from ui_bar import AnswerBar
 log = logging.getLogger("screen_answer")
 NOTICE_MS = 2500
 WAIT_MARK = "X"  # пауза или лимит; срок виден в подсказке иконки
-MAX_ATTEMPTS = 3
+MAX_ATTEMPTS = 4
 MAX_AUTO_WAIT_SEC = 60  # дольше этого лимит Groq не пережидается, а показывается
 RETRY_DELAY_SEC = 1.5
 HIDE_DELAY_SEC = 0.08  # время, за которое бар и рамка исчезают с экрана
@@ -115,6 +116,7 @@ class App(QObject):
         self.tray.toggle_bar.connect(self.toggle_bar)
         self.tray.toggle_mode.connect(self.toggle_mode)
         self.tray.copy_answer.connect(self.copy_answer)
+        self.tray.change_key.connect(self.change_key)
         self.tray.open_config.connect(self.open_config)
         self.tray.quit_requested.connect(QApplication.quit)
         self.hotkeys.triggered.connect(self._on_hotkey)
@@ -189,10 +191,10 @@ class App(QObject):
 
     async def _ask(self, number: int, image: bytes, mime: str, mode: str) -> Answer:
         """Запрос с повторами того же снимка: после лимита, временного сбоя или обрыва рассуждений."""
-        effort = None
+        effort, strict_json = None, True
         for attempt in range(MAX_ATTEMPTS):
             try:
-                return await self.client.ask(image, mime, mode, effort)
+                return await self.client.ask(image, mime, mode, effort, strict_json)
             except LLMError as exc:
                 if attempt == MAX_ATTEMPTS - 1:
                     raise
@@ -201,6 +203,9 @@ class App(QObject):
                     self.waiting.emit(number, delay)
                 elif exc.truncated and effort is None:
                     effort, delay = "none", 0  # не хватило токенов на рассуждения: спросить без них
+                elif exc.bad_json and strict_json:
+                    # При temperature 0 тот же запрос дал бы ту же ошибку.
+                    strict_json, delay = False, 0
                 elif exc.temporary:
                     delay = RETRY_DELAY_SEC
                 else:
@@ -265,6 +270,10 @@ class App(QObject):
         if self.answer is not None:
             text = self.answer.full if self.expanded else self.answer.short
             QGuiApplication.clipboard().setText(text)
+
+    def change_key(self) -> None:
+        if ask_key():
+            self.client.set_api(load_api_settings())
 
     def open_config(self) -> None:
         try:
@@ -378,6 +387,9 @@ def main() -> int:
     if not lock.tryLock(100):
         QMessageBox.information(None, "Screen Answer", "Программа уже запущена. Иконка — возле часов.")
         return 1
+    settings = load_api_settings()
+    if settings.provider == "groq" and not settings.api_key and not ask_key():
+        return 0
     controller = App()
     app.aboutToQuit.connect(controller.shutdown)
     # Пустой таймер даёт Python обработать Ctrl+C в консоли, пока работает цикл Qt.

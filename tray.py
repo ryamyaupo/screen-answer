@@ -66,6 +66,7 @@ class Tray(QObject):
     toggle_bar = pyqtSignal()
     toggle_mode = pyqtSignal()
     copy_answer = pyqtSignal()
+    change_key = pyqtSignal()
     open_config = pyqtSignal()
     quit_requested = pyqtSignal()
 
@@ -76,6 +77,7 @@ class Tray(QObject):
         self.menu.addAction("Показать/скрыть бар", self.toggle_bar.emit)
         self._mode_action = self.menu.addAction("", self.toggle_mode.emit)
         self.menu.addAction("Скопировать ответ", self.copy_answer.emit)
+        self.menu.addAction("Ключ Groq…", self.change_key.emit)
         self.menu.addAction("Открыть config.json", self.open_config.emit)
         self.menu.addSeparator()
         self.menu.addAction("Выход", self.quit_requested.emit)

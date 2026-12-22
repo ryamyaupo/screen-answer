@@ -16,12 +16,14 @@ from config import ApiSettings
 class LLMError(Exception):
     """str(exc) — короткий статус для бара, detail — подробности для полного вида."""
 
-    def __init__(self, status: str, detail: str = "", retry_after: float = 0, temporary: bool = False, truncated: bool = False):
+    def __init__(self, status: str, detail: str = "", retry_after: float = 0, temporary: bool = False, truncated: bool = False,
+                 bad_json: bool = False):
         super().__init__(status)
         self.detail = detail
         self.retry_after = retry_after
         self.temporary = temporary  # есть смысл повторить тот же запрос
         self.truncated = truncated  # модель упёрлась в предел токенов
+        self.bad_json = bad_json  # модель сбилась с формата, повторять нужно без строгого JSON
 
 
 @dataclass
@@ -51,6 +53,9 @@ def parse_options(text: str) -> str:
     return ", ".join(str(n) for n in sorted(numbers) if 1 <= n <= MAX_OPTION) or "0"
 
 
+ANSWERS = re.compile(r'"answers"\s*:\s*(\[[\d\s,"]*\])')
+
+
 def parse_choice(text: str) -> str:
     """Номера из JSON-ответа. Номер, которого нет среди выписанных вариантов, отбрасывается."""
     start, end = text.find("{"), text.rfind("}")
@@ -58,6 +63,9 @@ def parse_choice(text: str) -> str:
         data = json.loads(text[start : end + 1]) if start >= 0 else None
     except ValueError:
         data = None
+    if data is None and (match := ANSWERS.search(text)):
+        # JSON испорчен кавычкой или формулой в тексте варианта, но сами номера целы.
+        data = {"answers": match.group(1)}
     if not isinstance(data, dict) or "answers" not in data:
         return parse_options(text) if start < 0 else "0"
     answers, options = data["answers"], data.get("options")
@@ -86,6 +94,9 @@ class LLMClient:
         self.limits = ""  # остаток лимитов из последнего ответа
         self.usage = ""  # расход токенов последнего ответа, для лога
 
+    def set_api(self, api: ApiSettings) -> None:
+        self._api = api
+
     def check(self) -> None:
         """Проверка настроек до снимка экрана: без ключа снимать нечего."""
         api = self._api
@@ -93,17 +104,19 @@ class LLMClient:
             raise LLMError("Err: API_PROVIDER", "Допустимо: groq, openai_compatible или gemini.")
         if not api.api_key:
             name = "GROQ_API_KEY" if api.provider == "groq" else "API_KEY"
-            raise LLMError(f"Err: no {name}", f"Заполните {name} в файле .env и перезапустите программу.")
+            raise LLMError(f"Err: no {name}", f"Заполните {name} в файле .env и перезапустите программу. Ключ Groq можно вписать через меню трея.")
         if not api.model:
             raise LLMError("Err: no MODEL_NAME", "Заполните MODEL_NAME в файле .env и перезапустите программу.")
 
-    async def ask(self, image: bytes, mime: str, mode: str, effort: str | None = None) -> Answer:
+    async def ask(self, image: bytes, mime: str, mode: str, effort: str | None = None, strict_json: bool = True) -> Answer:
         """effort заменяет llm.reasoning_effort для одного запроса (только Groq)."""
         self.check()
         api = self._api
         encoded = base64.b64encode(image).decode("ascii")
         build = self._gemini if api.provider == "gemini" else self._openai
         url, headers, body = build(mode, encoded, mime)
+        if not strict_json:
+            body.pop("response_format", None)
         if effort and api.provider == "groq":
             body["reasoning_effort"] = effort
             if effort == "none":
@@ -124,6 +137,9 @@ class LLMClient:
             raise LLMError("Err: API_KEY", "В ключе есть недопустимые символы.") from exc
 
         self.limits = self._read_limits(response.headers)
+        bad_json = response.status_code == 400 and "json_validate_failed" in response.text
+        if bad_json and mode == "digit" and ANSWERS.search(draft := self._failed_generation(response)):
+            return make_answer(draft, mode)
         if response.status_code != 200:
             retry_after = (
                 parse_retry_after(response.headers.get("retry-after")) if response.status_code == 429 else 0
@@ -132,8 +148,8 @@ class LLMClient:
                 f"Err: {response.status_code}",
                 self._error_detail(response),
                 retry_after,
-                # Groq отвечает 400 json_validate_failed, если модель сбилась с формата.
-                temporary=response.status_code >= 500 or "json_validate_failed" in response.text,
+                temporary=response.status_code >= 500,
+                bad_json=bad_json,
                 truncated="max completion tokens reached" in response.text,
             )
         try:
@@ -251,6 +267,14 @@ class LLMClient:
         parts = candidate.get("content", {}).get("parts", [])
         text = "".join(part.get("text", "") for part in parts if not part.get("thought"))
         return text, candidate.get("finishReason") == "MAX_TOKENS"
+
+    @staticmethod
+    def _failed_generation(response: httpx.Response) -> str:
+        """Текст, который модель успела написать до ошибки json_validate_failed."""
+        try:
+            return str(response.json()["error"].get("failed_generation") or "")
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return ""
 
     def _error_detail(self, response: httpx.Response) -> str:
         try:
