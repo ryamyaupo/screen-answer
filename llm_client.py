@@ -1,4 +1,4 @@
-"""Запрос к Vision-модели: Groq, другой OpenAI-совместимый API или Gemini."""
+"""Запрос к Vision-модели: OpenAI-совместимые API, Gemini и Claude."""
 from __future__ import annotations
 
 import asyncio
@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import httpx
 
 from config import ApiSettings
+from providers import CLAUDE_VERSION, PROVIDERS
 
 
 class LLMError(Exception):
@@ -23,7 +24,7 @@ class LLMError(Exception):
         self.retry_after = retry_after
         self.temporary = temporary  # есть смысл повторить тот же запрос
         self.truncated = truncated  # модель упёрлась в предел токенов
-        self.bad_json = bad_json  # модель сбилась с формата, повторять нужно без строгого JSON
+        self.bad_json = bad_json  # повторять нужно без строгого JSON и необязательных параметров
 
 
 @dataclass
@@ -100,23 +101,29 @@ class LLMClient:
     def check(self) -> None:
         """Проверка настроек до снимка экрана: без ключа снимать нечего."""
         api = self._api
-        if api.provider not in ("groq", "openai_compatible", "gemini"):
-            raise LLMError("Err: API_PROVIDER", "Допустимо: groq, openai_compatible или gemini.")
+        known = PROVIDERS.get(api.provider)
+        if known is None:
+            raise LLMError("Err: API_PROVIDER", "Допустимо: " + ", ".join(PROVIDERS) + ".")
+        where = "Откройте «Сервис и ключ…» в меню иконки возле часов."
         if not api.api_key:
-            name = "GROQ_API_KEY" if api.provider == "groq" else "API_KEY"
-            raise LLMError(f"Err: no {name}", f"Заполните {name} в файле .env и перезапустите программу. Ключ Groq можно вписать через меню трея.")
+            raise LLMError(f"Err: no {known.key_name}", "Нет ключа. " + where)
         if not api.model:
-            raise LLMError("Err: no MODEL_NAME", "Заполните MODEL_NAME в файле .env и перезапустите программу.")
+            raise LLMError(f"Err: no {known.model_name}", "Не указана модель. " + where)
 
     async def ask(self, image: bytes, mime: str, mode: str, effort: str | None = None, strict_json: bool = True) -> Answer:
-        """effort заменяет llm.reasoning_effort для одного запроса (только Groq)."""
+        """effort заменяет llm.reasoning_effort для одного запроса (только Groq).
+
+        strict_json=False убирает и необязательные параметры: их набор зависит от модели.
+        """
         self.check()
         api = self._api
         encoded = base64.b64encode(image).decode("ascii")
-        build = self._gemini if api.provider == "gemini" else self._openai
+        build = {"gemini": self._gemini, "claude": self._claude}.get(api.provider, self._openai)
         url, headers, body = build(mode, encoded, mime)
         if not strict_json:
             body.pop("response_format", None)
+            if api.provider != "groq":
+                self._strip_optional(body)
         if effort and api.provider == "groq":
             body["reasoning_effort"] = effort
             if effort == "none":
@@ -132,6 +139,12 @@ class LLMClient:
         except (httpx.InvalidURL, httpx.UnsupportedProtocol) as exc:
             raise LLMError("Err: API_BASE_URL", "Проверьте адрес API в .env.") from exc
         except httpx.HTTPError as exc:
+            if "CERTIFICATE_VERIFY_FAILED" in str(exc):
+                raise LLMError(
+                    "Err: certificate",
+                    "Эта сеть перехватывает соединение с сервисом, поэтому ключ и снимок не отправлены. "
+                    "Выберите другой сервис в меню иконки.",
+                ) from exc
             raise LLMError("Err: network", type(exc).__name__, temporary=True) from exc
         except UnicodeEncodeError as exc:
             raise LLMError("Err: API_KEY", "В ключе есть недопустимые символы.") from exc
@@ -140,10 +153,11 @@ class LLMClient:
         bad_json = response.status_code == 400 and "json_validate_failed" in response.text
         if bad_json and mode == "digit" and ANSWERS.search(draft := self._failed_generation(response)):
             return make_answer(draft, mode)
+        if response.status_code == 400 and api.provider != "groq":
+            # Модель могла не принять параметр. Если дело в ключе, повтор ничего не изменит.
+            bad_json = "api key" not in response.text.lower()
         if response.status_code != 200:
-            retry_after = (
-                parse_retry_after(response.headers.get("retry-after")) if response.status_code == 429 else 0
-            )
+            retry_after = self._retry_after(response) if response.status_code == 429 else 0
             raise LLMError(
                 f"Err: {response.status_code}",
                 self._error_detail(response),
@@ -155,14 +169,16 @@ class LLMClient:
         try:
             data = response.json()
             self.usage = str(data.get("usage") or "")
-            text, limited = (
-                self._parse_gemini(data) if api.provider == "gemini" else self._parse_openai(data)
+            parse = {"gemini": self._parse_gemini, "claude": self._parse_claude}.get(
+                api.provider, self._parse_openai
             )
+            text, limited = parse(data)
         except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
             raise LLMError("Err: bad response", "Ответ сервера не похож на формат выбранного API.") from exc
         # Оборванный список номеров или JSON хуже ошибки: он выглядит как готовый ответ.
         if limited and (mode == "digit" or not text.strip()):
-            raise LLMError("Err: token limit", "Модели не хватило предела токенов ответа.", truncated=True)
+            raise LLMError("Err: token limit", "Модели не хватило предела токенов ответа.",
+                           truncated=api.provider == "groq")  # только Groq можно спросить без рассуждений
         return make_answer(text, mode)
 
     async def close(self) -> None:
@@ -183,13 +199,23 @@ class LLMClient:
     def _prompts(self, mode: str) -> tuple[str, str, int]:
         options = self._options
         if mode == "digit":
-            return options["system_prompt_digit"], options["user_prompt_digit"], options["max_tokens_digit"]
+            return options["system_prompt_digit"], options["user_prompt_digit"], self._cap("max_tokens_digit")
         system = options["system_prompt_detailed" if mode == "detailed" else "system_prompt"]
-        return system, options["user_prompt"], options["max_tokens"]
+        return system, options["user_prompt"], self._cap("max_tokens")
+
+    def _cap(self, name: str) -> int:
+        # Значения в config.json рассчитаны на лимиты Groq; другим моделям нужен запас на рассуждения.
+        return max(self._options[name] or 0, PROVIDERS[self._api.provider].min_tokens)
+
+    def _effort(self) -> str:
+        """Рассуждения для сервисов, где их нельзя выключить."""
+        effort = self._options["reasoning_effort"]
+        return effort if effort in ("low", "medium", "high") else "low"
 
     def _openai(self, mode: str, encoded: str, mime: str) -> tuple[str, dict, dict]:
         system, user, max_tokens = self._prompts(mode)
-        groq = self._api.provider == "groq"
+        provider = self._api.provider
+        groq, openai = provider == "groq", provider == "openai"
         url = self._api.base_url
         if not url.endswith("/chat/completions"):
             url += "/chat/completions"
@@ -206,12 +232,16 @@ class LLMClient:
                 },
             ],
         }
-        if self._options["temperature"] is not None:
+        if self._options["temperature"] is not None and not openai:  # модели GPT с рассуждениями её не принимают
             body["temperature"] = self._options["temperature"]
         if max_tokens:
-            body["max_completion_tokens" if groq else self._options["max_tokens_param"]] = max_tokens
-        if groq and mode == "digit":
+            body["max_completion_tokens" if groq or openai else self._options["max_tokens_param"]] = max_tokens
+        if (groq or openai) and mode == "digit":
             body["response_format"] = {"type": "json_object"}
+        if openai:
+            body["reasoning_effort"] = self._effort()
+        if provider == "openrouter":
+            body["reasoning"] = {"effort": self._effort(), "exclude": True}
         if groq:
             # chat_template_kwargs Groq отклоняет с ошибкой 400, рассуждения задаёт только этот параметр.
             effort = self._options["reasoning_effort"] or "none"
@@ -224,11 +254,11 @@ class LLMClient:
     def _gemini(self, mode: str, encoded: str, mime: str) -> tuple[str, dict, dict]:
         system, user, max_tokens = self._prompts(mode)
         model = self._api.model.removeprefix("models/")
-        generation = {}
-        if self._options["temperature"] is not None:
-            generation["temperature"] = self._options["temperature"]
+        generation = {"thinkingConfig": {"thinkingLevel": self._effort().upper()}}
         if max_tokens:
             generation["maxOutputTokens"] = max_tokens
+        if mode == "digit":
+            generation["responseMimeType"] = "application/json"
         body = {
             "systemInstruction": {"parts": [{"text": system}]},
             "contents": [
@@ -250,8 +280,59 @@ class LLMClient:
             body,
         )
 
+    def _claude(self, mode: str, encoded: str, mime: str) -> tuple[str, dict, dict]:
+        system, user, max_tokens = self._prompts(mode)
+        body = {
+            "model": self._api.model,
+            "max_tokens": max_tokens,
+            "system": system,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "source": {"type": "base64", "media_type": mime, "data": encoded}},
+                        {"type": "text", "text": user},
+                    ],
+                }
+            ],
+            "output_config": {"effort": self._effort()},
+        }
+        body.update(self._options["extra_body"])
+        headers = {"x-api-key": self._api.api_key, "anthropic-version": CLAUDE_VERSION}
+        if self._api.model == PROVIDERS["claude"].model:
+            # Если фильтр безопасности ошибочно отклонит вопрос, на него ответит другая модель Claude.
+            headers["anthropic-beta"] = "server-side-fallback-2026-07-01"
+            body["fallbacks"] = "default"
+        return f"{self._api.base_url}/messages", headers, body
+
+    def _strip_optional(self, body: dict) -> None:
+        for name in ("temperature", "reasoning_effort", "reasoning", "output_config", "fallbacks"):
+            body.pop(name, None)
+        if self._api.provider == "openai_compatible":
+            body.pop(self._options["max_tokens_param"], None)
+        generation = body.get("generationConfig", {})
+        for name in ("thinkingConfig", "responseMimeType"):
+            generation.pop(name, None)
+
+    @staticmethod
+    def _retry_after(response: httpx.Response) -> float:
+        # Gemini сообщает срок не в заголовке, а в тексте ошибки.
+        match = re.search(r'"retryDelay"\s*:\s*"([\d.]+)s"', response.text)
+        return parse_retry_after(response.headers.get("retry-after") or (match.group(1) if match else None))
+
+    @staticmethod
+    def _parse_claude(data: dict) -> tuple[str, bool]:
+        if data["stop_reason"] == "refusal":
+            raise LLMError("Err: blocked", "Модель отказалась отвечать на этот вопрос.")
+        text = "".join(block["text"] for block in data["content"] if block["type"] == "text")
+        return text, data["stop_reason"] == "max_tokens"
+
     @staticmethod
     def _parse_openai(data: dict) -> tuple[str, bool]:
+        if "choices" not in data and isinstance(data.get("error"), dict):
+            # OpenRouter присылает сбой выбранной модели с кодом 200.
+            error = data["error"]
+            raise LLMError(f"Err: {error.get('code', 'model')}", str(error.get("message", ""))[:500])
         choice = data["choices"][0]
         content = choice["message"].get("content") or ""
         if isinstance(content, list):

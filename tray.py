@@ -78,7 +78,7 @@ class Tray(QObject):
         self.menu.addAction("Показать/скрыть бар", self.toggle_bar.emit)
         self._mode_action = self.menu.addAction("", self.toggle_mode.emit)
         self.menu.addAction("Скопировать ответ", self.copy_answer.emit)
-        self.menu.addAction("Ключ Groq…", self.change_key.emit)
+        self.menu.addAction("Сервис и ключ…", self.change_key.emit)
         self.menu.addAction("Открыть config.json", self.open_config.emit)
         self._delete_action = self.menu.addAction("", self.cancel_delete.emit)
         self.set_delete_time("")

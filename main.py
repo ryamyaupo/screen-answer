@@ -285,6 +285,8 @@ class App(QObject):
     def change_key(self) -> None:
         if ask_key():
             self.client.set_api(load_api_settings())
+            # Долгий лимит прежнего сервиса к новому не относится, обычная пауза остаётся.
+            self._next_allowed = min(self._next_allowed, time.monotonic() + self.config["cooldown_sec"])
 
     def _check_delete(self) -> None:
         if time.time() >= self._delete_at:
@@ -418,7 +420,7 @@ def main() -> int:
         cleanup.erase()  # срок вышел, пока программа была закрыта
         return 0
     settings = load_api_settings()
-    if settings.provider == "groq" and not settings.api_key and not ask_key(first_run=True):
+    if not settings.api_key and not ask_key(first_run=True):
         return 0
     controller = App()
     app.aboutToQuit.connect(controller.shutdown)

@@ -11,6 +11,8 @@ from pathlib import Path
 
 from dotenv import dotenv_values
 
+from providers import PROVIDERS
+
 # В собранном .exe настройки лежат рядом с ним, а не во временной папке PyInstaller.
 APP_DIR = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
@@ -86,17 +88,14 @@ DEFAULTS: dict = {
     "debug_mode": False,
 }
 
-GROQ_URL = "https://api.groq.com/openai/v1"
-GROQ_MODEL = "qwen/qwen3.8-27b"
+GROQ_URL = PROVIDERS["groq"].base_url
+GROQ_MODEL = PROVIDERS["groq"].model
+KEY_NAMES = tuple(provider.key_name for provider in PROVIDERS.values())
 API_NAMES = (
-    "API_PROVIDER", "GROQ_API_KEY", "API_KEY", "API_BASE_URL", "MODEL_NAME", "REQUEST_TIMEOUT_SEC",
+    "API_PROVIDER", "API_BASE_URL", "MODEL_NAME", "REQUEST_TIMEOUT_SEC",
+    *KEY_NAMES, *(provider.model_name for provider in PROVIDERS.values()),
 )
 ANSWER_MODES = ("digit", "short", "detailed")
-
-DEFAULT_URLS = {
-    "openai_compatible": "https://api.openai.com/v1",
-    "gemini": "https://generativelanguage.googleapis.com/v1beta",
-}
 
 
 @dataclass
@@ -165,25 +164,30 @@ def save_env(name: str, value: str, path: Path = ENV_PATH) -> None:
     path.write_text(text, encoding="utf-8")
 
 
-def load_api_settings(path: Path = ENV_PATH) -> ApiSettings:
+def load_api_settings(path: Path = ENV_PATH, provider: str = "") -> ApiSettings:
+    """Настройки выбранного сервиса; provider позволяет прочитать настройки другого."""
     values = read_env(path)
 
     def get(name: str, default: str = "") -> str:
         # .env важнее системных переменных: имя API_KEY может быть занято другой программой.
         return (values.get(name) or os.environ.get(name) or default).strip()
 
-    provider = get("API_PROVIDER", "groq").lower()
+    active = get("API_PROVIDER", "groq").lower()
+    name = provider or active
+    known = PROVIDERS.get(name)
+    if known is None:
+        return ApiSettings(name, "", "")
     try:
-        timeout = max(1.0, float(get("REQUEST_TIMEOUT_SEC", "30")))
+        timeout = max(1.0, float(get("REQUEST_TIMEOUT_SEC") or known.timeout))
     except ValueError:
-        timeout = 30.0
-    if provider == "groq":
-        # Адрес постоянный: чужой API_BASE_URL не должен получить ключ Groq.
-        return ApiSettings(provider, GROQ_URL, get("GROQ_API_KEY"), get("MODEL_NAME", GROQ_MODEL), timeout)
-    return ApiSettings(
-        provider=provider,
-        base_url=get("API_BASE_URL", DEFAULT_URLS.get(provider, "")).rstrip("/"),
-        api_key=get("API_KEY"),
-        model=get("MODEL_NAME"),
-        timeout=timeout,
-    )
+        timeout = known.timeout
+    # MODEL_NAME из версий до 1.2 относится только к сервису, который тогда был выбран.
+    model = get(known.model_name) or (get("MODEL_NAME") if name == active else "") or known.model
+    key, url = get(known.key_name), known.base_url
+    if name == "gemini" and not key and name == active:
+        # Прежний формат: общий API_KEY и, возможно, свой адрес. Адрес берётся только вместе с этим ключом.
+        key, url = get("API_KEY"), get("API_BASE_URL", url)
+    elif not url:
+        url = get("API_BASE_URL")
+    # У остальных сервисов адрес постоянный: чужой API_BASE_URL не должен получить их ключ.
+    return ApiSettings(name, url.rstrip("/"), key, model, timeout)

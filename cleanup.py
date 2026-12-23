@@ -12,7 +12,7 @@ from pathlib import Path
 
 from PyQt6.QtCore import QStandardPaths
 
-from config import API_NAMES, APP_DIR, CONFIG_PATH, DEBUG_DIR, ENV_PATH, read_env, save_env
+from config import API_NAMES, APP_DIR, KEY_NAMES, CONFIG_PATH, DEBUG_DIR, ENV_PATH, read_env, save_env
 
 HOURS = 3
 NAME = "SELF_DELETE_AT"
@@ -52,7 +52,8 @@ def _erase_env() -> None:
     if set(read_env()) <= {*API_NAMES, NAME}:
         ENV_PATH.unlink(missing_ok=True)
     else:
-        save_env("GROQ_API_KEY", "")
+        for name in read_env().keys() & set(KEY_NAMES):
+            save_env(name, "")
         cancel()
 
 
