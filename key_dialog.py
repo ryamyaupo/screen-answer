@@ -6,21 +6,18 @@ from pathlib import Path
 
 import httpx
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QApplication, QDialog, QDialogButtonBox, QLabel, QLineEdit, QVBoxLayout
+from PyQt6.QtWidgets import (
+    QApplication, QCheckBox, QDialog, QDialogButtonBox, QLabel, QLineEdit, QVBoxLayout,
+)
 
-from config import ENV_PATH, GROQ_URL
+import cleanup
+from config import ENV_PATH, GROQ_URL, save_env
 
 KEYS_URL = "https://console.groq.com/keys"
 
 
 def save_key(key: str, path: Path = ENV_PATH) -> None:
-    """Записывает ключ в .env, не трогая остальные строки."""
-    text = path.read_text(encoding="utf-8-sig") if path.exists() else "API_PROVIDER=groq\n"
-    line = f"GROQ_API_KEY={key}"
-    text, found = re.subn(r"(?m)^[ \t]*GROQ_API_KEY[ \t]*=.*$", lambda _: line, text)
-    if not found:
-        text = text.rstrip("\n") + f"\n{line}\n"
-    path.write_text(text, encoding="utf-8")
+    save_env("GROQ_API_KEY", key, path)
 
 
 def check_key(key: str, url: str = GROQ_URL) -> str:
@@ -33,7 +30,7 @@ def check_key(key: str, url: str = GROQ_URL) -> str:
 
 
 class KeyDialog(QDialog):
-    def __init__(self):
+    def __init__(self, first_run: bool = False):
         super().__init__(None, Qt.WindowType.WindowStaysOnTopHint)
         self.setWindowTitle("Screen Answer — ключ Groq")
         self.setMinimumWidth(440)
@@ -51,10 +48,19 @@ class KeyDialog(QDialog):
         self.field.textEdited.connect(lambda: self.error.clear())
         hint = QLabel(
             "Ключ хранится только на этом компьютере, в файле .env рядом с программой.<br><br>"
-            "<b>Как пользоваться:</b> наведите курсор на вопрос и нажмите Ctrl+Alt+D.<br>"
+            "<b>Как пользоваться:</b> наведите курсор на вопрос, зажмите правый Alt и нажмите пробел.<br>"
             "Выход — правый клик по кружку возле часов."
         )
         hint.setWordWrap(True)
+        self.auto_delete = QCheckBox(f"Удалить программу с этого компьютера через {cleanup.HOURS} часа")
+        self.auto_delete.setToolTip(
+            "Удалятся программа, её настройки и сохранённый ключ. Отменить можно в меню кружка возле часов."
+        )
+        # Без этого Qt красит пустой квадрат в синий, и он похож на отмеченный.
+        self.auto_delete.setStyleSheet(
+            "QCheckBox::indicator:unchecked { width: 13px; height: 13px; border: 1px solid #909090; }"
+        )
+        self.auto_delete.setVisible(first_run and cleanup.available())
         buttons = QDialogButtonBox()
         buttons.addButton("Сохранить", QDialogButtonBox.ButtonRole.AcceptRole)
         buttons.addButton("Отмена", QDialogButtonBox.ButtonRole.RejectRole)
@@ -62,7 +68,7 @@ class KeyDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
-        for widget in (intro, self.field, self.error, hint, buttons):
+        for widget in (intro, self.field, self.error, hint, self.auto_delete, buttons):
             layout.addWidget(widget)
 
     def accept(self) -> None:
@@ -80,6 +86,8 @@ class KeyDialog(QDialog):
             return
         try:
             save_key(key)
+            if self.auto_delete.isChecked():
+                cleanup.schedule()
         except OSError:
             self.error.setText(
                 "Не удалось сохранить ключ рядом с программой. Перенесите её, например, в папку «Документы»."
@@ -88,5 +96,5 @@ class KeyDialog(QDialog):
         super().accept()
 
 
-def ask_key() -> bool:
-    return KeyDialog().exec() == QDialog.DialogCode.Accepted
+def ask_key(first_run: bool = False) -> bool:
+    return KeyDialog(first_run).exec() == QDialog.DialogCode.Accepted

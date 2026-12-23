@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,7 +24,7 @@ DEFAULTS: dict = {
     "hotkeys": {
         "capture_region": "Ctrl+Alt+S",
         "capture_window": "Ctrl+Alt+A",
-        "capture_cursor": "Ctrl+Alt+D",
+        "capture_cursor": "RAlt+Space",
         "toggle_bar": "Ctrl+Alt+H",
         "copy_answer": "Ctrl+Alt+C",
         "toggle_full": "Ctrl+Alt+E",
@@ -87,6 +88,9 @@ DEFAULTS: dict = {
 
 GROQ_URL = "https://api.groq.com/openai/v1"
 GROQ_MODEL = "qwen/qwen3.8-27b"
+API_NAMES = (
+    "API_PROVIDER", "GROQ_API_KEY", "API_KEY", "API_BASE_URL", "MODEL_NAME", "REQUEST_TIMEOUT_SEC",
+)
 ANSWER_MODES = ("digit", "short", "detailed")
 
 DEFAULT_URLS = {
@@ -147,8 +151,22 @@ def load_config(path: Path = CONFIG_PATH) -> tuple[dict, str | None]:
         return copy.deepcopy(DEFAULTS), f"Err: config.json ({exc})"
 
 
+def read_env(path: Path = ENV_PATH) -> dict[str, str | None]:
+    return dict(dotenv_values(path, encoding="utf-8-sig")) if path.exists() else {}
+
+
+def save_env(name: str, value: str, path: Path = ENV_PATH) -> None:
+    """Записывает одну переменную в .env, не трогая остальные строки."""
+    text = path.read_text(encoding="utf-8-sig") if path.exists() else "API_PROVIDER=groq\n"
+    line = f"{name}={value}"
+    text, found = re.subn(rf"(?m)^[ \t]*{name}[ \t]*=.*$", lambda _: line, text)
+    if not found:
+        text = text.rstrip("\n") + f"\n{line}\n"
+    path.write_text(text, encoding="utf-8")
+
+
 def load_api_settings(path: Path = ENV_PATH) -> ApiSettings:
-    values = dotenv_values(path, encoding="utf-8-sig") if path.exists() else {}
+    values = read_env(path)
 
     def get(name: str, default: str = "") -> str:
         # .env важнее системных переменных: имя API_KEY может быть занято другой программой.

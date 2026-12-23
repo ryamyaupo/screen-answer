@@ -5,7 +5,7 @@
   "hotkeys": {
     "capture_region": "Ctrl+Alt+S",
     "capture_window": "Ctrl+Alt+A",
-    "capture_cursor": "Ctrl+Alt+D",
+    "capture_cursor": "RAlt+Space",
     "toggle_bar": "Ctrl+Alt+H",
     "copy_answer": "Ctrl+Alt+C",
     "toggle_full": "Ctrl+Alt+E"

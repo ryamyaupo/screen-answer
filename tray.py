@@ -68,6 +68,7 @@ class Tray(QObject):
     copy_answer = pyqtSignal()
     change_key = pyqtSignal()
     open_config = pyqtSignal()
+    cancel_delete = pyqtSignal()
     quit_requested = pyqtSignal()
 
     def __init__(self, visible: bool, mode: str):
@@ -79,6 +80,8 @@ class Tray(QObject):
         self.menu.addAction("Скопировать ответ", self.copy_answer.emit)
         self.menu.addAction("Ключ Groq…", self.change_key.emit)
         self.menu.addAction("Открыть config.json", self.open_config.emit)
+        self._delete_action = self.menu.addAction("", self.cancel_delete.emit)
+        self.set_delete_time("")
         self.menu.addSeparator()
         self.menu.addAction("Выход", self.quit_requested.emit)
         self.set_mode(mode)
@@ -101,6 +104,11 @@ class Tray(QObject):
 
     def set_mode(self, mode: str) -> None:
         self._mode_action.setText("Режим: " + MODE_NAMES[mode])
+
+    def set_delete_time(self, text: str) -> None:
+        """Пустая строка — автоудаление не заказано."""
+        self._delete_action.setText(f"Отменить автоудаление (в {text})")
+        self._delete_action.setVisible(bool(text))
 
     def hide(self) -> None:
         self._icon.hide()

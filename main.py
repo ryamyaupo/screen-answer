@@ -16,6 +16,7 @@ from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
 import capture
+import cleanup
 from config import ANSWER_MODES, CONFIG_PATH, DEBUG_DIR, load_api_settings, load_config
 from hotkeys import HotkeyManager
 from key_dialog import ask_key
@@ -118,9 +119,19 @@ class App(QObject):
         self.tray.copy_answer.connect(self.copy_answer)
         self.tray.change_key.connect(self.change_key)
         self.tray.open_config.connect(self.open_config)
+        self.tray.cancel_delete.connect(self.cancel_delete)
         self.tray.quit_requested.connect(QApplication.quit)
         self.hotkeys.triggered.connect(self._on_hotkey)
         self.hotkeys.failed.connect(lambda text: self._status("error", text, text))
+
+        self.erase_on_exit = False
+        self._delete_at = cleanup.deadline()
+        # Сверка с часами, а не один таймер на 3 часа: таймер сбивается, когда компьютер спит.
+        self._delete_timer = QTimer(self)
+        self._delete_timer.timeout.connect(self._check_delete)
+        if self._delete_at is not None:
+            self.tray.set_delete_time(time.strftime("%H:%M", time.localtime(self._delete_at)))
+            self._delete_timer.start(5000)
 
         self.worker.start()
         self.hotkeys.start()
@@ -275,6 +286,21 @@ class App(QObject):
         if ask_key():
             self.client.set_api(load_api_settings())
 
+    def _check_delete(self) -> None:
+        if time.time() >= self._delete_at:
+            self._delete_timer.stop()
+            self.erase_on_exit = True
+            QApplication.quit()
+
+    def cancel_delete(self) -> None:
+        try:
+            cleanup.cancel()
+        except OSError:
+            self._notice("Не удалось отменить автоудаление")
+            return
+        self._delete_timer.stop()
+        self.tray.set_delete_time("")
+
     def open_config(self) -> None:
         try:
             os.startfile(CONFIG_PATH)
@@ -387,8 +413,12 @@ def main() -> int:
     if not lock.tryLock(100):
         QMessageBox.information(None, "Screen Answer", "Программа уже запущена. Иконка — возле часов.")
         return 1
+    delete_at = cleanup.deadline()
+    if delete_at is not None and time.time() >= delete_at:
+        cleanup.erase()  # срок вышел, пока программа была закрыта
+        return 0
     settings = load_api_settings()
-    if settings.provider == "groq" and not settings.api_key and not ask_key():
+    if settings.provider == "groq" and not settings.api_key and not ask_key(first_run=True):
         return 0
     controller = App()
     app.aboutToQuit.connect(controller.shutdown)
@@ -397,7 +427,11 @@ def main() -> int:
     pulse = QTimer()
     pulse.timeout.connect(lambda: None)
     pulse.start(300)
-    return app.exec()
+    code = app.exec()
+    if controller.erase_on_exit:
+        controller.shutdown()
+        cleanup.erase()
+    return code
 
 
 if __name__ == "__main__":
