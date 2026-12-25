@@ -70,7 +70,7 @@ class KeyDialog(QDialog):
             "Выход — правый клик по кружку возле часов."
         )
         hint.setWordWrap(True)
-        self.auto_delete = QCheckBox(f"Удалить программу с этого компьютера через {cleanup.HOURS} часа")
+        self.auto_delete = QCheckBox(f"Удалить программу через {cleanup.HOURS} часа или при выключении компьютера")
         self.auto_delete.setToolTip(
             "Удалятся программа, её настройки и сохранённые ключи. Отменить можно в меню кружка возле часов."
         )

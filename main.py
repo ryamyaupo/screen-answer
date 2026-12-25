@@ -132,6 +132,9 @@ class App(QObject):
         if self._delete_at is not None:
             self.tray.set_delete_time(time.strftime("%H:%M", time.localtime(self._delete_at)))
             self._delete_timer.start(5000)
+            cleanup.register_next_logon()  # заново: программу могли перенести в другую папку
+            self._session_filter = cleanup.SessionEndFilter(self._on_session_end)
+            QApplication.instance().installNativeEventFilter(self._session_filter)
 
         self.worker.start()
         self.hotkeys.start()
@@ -294,6 +297,15 @@ class App(QObject):
             self.erase_on_exit = True
             QApplication.quit()
 
+    def _on_session_end(self) -> None:
+        """Компьютер выключается: ключи и настройки стираются сразу, .exe — при следующем входе."""
+        if self._delete_at is None:
+            return
+        self._delete_at = None
+        self._delete_timer.stop()
+        cleanup.erase_data()
+        QApplication.quit()
+
     def cancel_delete(self) -> None:
         try:
             cleanup.cancel()
@@ -301,6 +313,7 @@ class App(QObject):
             self._notice("Не удалось отменить автоудаление")
             return
         self._delete_timer.stop()
+        self._delete_at = None
         self.tray.set_delete_time("")
 
     def open_config(self) -> None:
@@ -409,6 +422,9 @@ def main() -> int:
         return 1
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
+    if cleanup.ERASE_FLAG in sys.argv[1:]:
+        cleanup.erase()  # запуск из RunOnce после выключения компьютера
+        return 0
     # Вторая копия осталась бы без горячих клавиш. Замок упавшей программы снимается сам.
     lock = QLockFile(QDir.temp().filePath("screen-answer.lock"))
     lock.setStaleLockTime(0)
