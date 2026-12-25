@@ -1,4 +1,4 @@
-"""Глобальные хоткеи в отдельном потоке: RegisterHotKey, а для правого Alt — хук клавиатуры."""
+"""Глобальные хоткеи в отдельном потоке: RegisterHotKey, а для правого Alt и кнопок мыши — хуки."""
 from __future__ import annotations
 
 import ctypes
@@ -31,10 +31,26 @@ user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
 user32.GetAsyncKeyState.restype = ctypes.c_short
 user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]
 
+
+class MSLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("pt", wintypes.POINT),
+        ("mouseData", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
 WM_QUIT = 0x0012
 WM_HOTKEY = 0x0312
 WM_CHORD = 0x8001  # WM_APP + 1: сочетание с правым Alt
 WH_KEYBOARD_LL = 13
+WH_MOUSE_LL = 14
+MOUSE_DOWN = {0x0201: "left", 0x0204: "right"}
+MOUSE_UP = {0x0202: "left", 0x0205: "right"}
+MOUSE_CHORD = {"lmb+rmb", "rmb+lmb"}  # левая и правая кнопки мыши вместе
+CHORD_MS = 1000  # вторая кнопка должна быть нажата не позже этого срока после первой
 KEY_DOWN = (0x0100, 0x0104)  # WM_KEYDOWN, WM_SYSKEYDOWN
 KEYEVENTF_KEYUP = 0x2
 VK_SPACE = 0x20
@@ -103,6 +119,36 @@ class RightAltSpace:
         return fired, hide
 
 
+class MouseChord:
+    """Замечает одновременное нажатие левой и правой кнопок. Обычные клики не меняет.
+
+    Первая кнопка уже дошла до окна под курсором, поэтому глотается только вторая:
+    так при порядке «левая, затем правая» не открывается контекстное меню.
+    """
+
+    def __init__(self):
+        self._down: dict[str, int] = {}
+        self._swallow = ""
+
+    def handle(self, message: int, time_ms: int) -> tuple[bool, bool]:
+        """Возвращает (сработало ли сочетание, скрыть ли событие от других программ)."""
+        if message in MOUSE_DOWN:
+            button = MOUSE_DOWN[message]
+            pressed = self._down.pop("right" if button == "left" else "left", None)
+            # DWORD времени переполняется раз в 49 дней.
+            if pressed is not None and (time_ms - pressed) & 0xFFFFFFFF <= CHORD_MS:
+                self._swallow = button
+                return True, True
+            self._down[button] = time_ms
+        elif message in MOUSE_UP:
+            button = MOUSE_UP[message]
+            self._down.pop(button, None)
+            if self._swallow == button:
+                self._swallow = ""
+                return False, True
+        return False, False
+
+
 class HotkeyManager(QObject):
     triggered = pyqtSignal(str)
     failed = pyqtSignal(str)
@@ -135,12 +181,22 @@ class HotkeyManager(QObject):
         actions: dict[int, str] = {}
         busy = []
         chord_action = ""
-        hook = None
-        callback = HOOKPROC(self._keyboard_callback())  # ссылка нужна, пока жив хук
+        hook = mouse_hook = mouse_callback = None
+        callback = HOOKPROC(self._keyboard_callback())  # ссылки нужны, пока живы хуки
         for number, (action, text) in enumerate(self._hotkeys.items(), start=1):
             if not text:
                 continue  # пустая строка в конфиге отключает хоткей
-            if str(text).replace(" ", "").lower() in RALT_SPACE:
+            compact = str(text).replace(" ", "").lower()
+            if compact in MOUSE_CHORD:
+                if mouse_hook is None:
+                    mouse_callback = HOOKPROC(self._mouse_callback(action))
+                    module = kernel32.GetModuleHandleW(None)
+                    mouse_hook = user32.SetWindowsHookExW(WH_MOUSE_LL, mouse_callback, module, 0)
+                    if mouse_hook:
+                        continue
+                busy.append(f"{text} занят")
+                continue
+            if compact in RALT_SPACE:
                 if hook is None:
                     module = kernel32.GetModuleHandleW(None)
                     hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, callback, module, 0)
@@ -175,6 +231,24 @@ class HotkeyManager(QObject):
                 user32.UnregisterHotKey(None, number)
             if hook:
                 user32.UnhookWindowsHookEx(hook)
+            if mouse_hook:
+                user32.UnhookWindowsHookEx(mouse_hook)
+
+    def _mouse_callback(self, action: str):
+        chord = MouseChord()
+
+        def callback(code: int, message: int, data: int) -> int:
+            # Вызывается на каждое движение мыши, поэтому лишнее отсекается сразу.
+            if code == 0 and (message in MOUSE_DOWN or message in MOUSE_UP):
+                time_ms = ctypes.cast(data, ctypes.POINTER(MSLLHOOKSTRUCT)).contents.time
+                fired, hide = chord.handle(message, time_ms)
+                if fired:
+                    self.triggered.emit(action)
+                if hide:
+                    return 1
+            return user32.CallNextHookEx(None, code, message, data)
+
+        return callback
 
     def _keyboard_callback(self):
         chord = RightAltSpace(lambda key: user32.GetAsyncKeyState(key) < 0)

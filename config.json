@@ -6,6 +6,7 @@
     "capture_region": "Ctrl+Alt+S",
     "capture_window": "Ctrl+Alt+A",
     "capture_cursor": "RAlt+Space",
+    "capture_cursor_mouse": "LMB+RMB",
     "toggle_bar": "Ctrl+Alt+H",
     "copy_answer": "Ctrl+Alt+C",
     "toggle_full": "Ctrl+Alt+E"

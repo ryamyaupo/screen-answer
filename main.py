@@ -150,6 +150,7 @@ class App(QObject):
             "capture_region": self.capture_region,
             "capture_window": self.capture_window,
             "capture_cursor": self.capture_cursor,
+            "capture_cursor_mouse": self.capture_cursor_mouse,
             "toggle_bar": self.toggle_bar,
             "copy_answer": self.copy_answer,
             "toggle_full": self.toggle_full,
@@ -189,6 +190,13 @@ class App(QObject):
             )
         except capture.CaptureError as exc:
             self._status("error", str(exc), str(exc))
+
+    def capture_cursor_mouse(self) -> None:
+        # При выделении области правая кнопка — отмена, а хук её уже перехватил.
+        if self.selector.is_active():
+            self.selector.cancel()
+        else:
+            self.capture_cursor()
 
     def start_request(self, rect: capture.Rect, marker: tuple[int, int] | None = None) -> None:
         if not self._can_send():
