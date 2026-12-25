@@ -1,12 +1,16 @@
 # Screen Answer
 
+<p align="center">
+  <a href="https://github.com/ryamyaupo/screen-answer/releases/latest/download/ScreenAnswer.exe"><img src="assets/download.svg" width="640" alt="Скачать ScreenAnswer.exe"></a>
+</p>
+
 Снимает область экрана или активное окно по горячей клавише, отправляет снимок в Vision-модель выбранного сервиса (Groq, Google Gemini, OpenAI, Claude, OpenRouter или другой) и показывает номер варианта цветом иконки в трее и цифрой в мини-баре. Windows 10/11, Python 3.11+.
 
 ## Быстрый старт
 
 Нужны только Windows 10/11 (64-bit), интернет и ключ одного из сервисов; у Groq и Gemini есть бесплатный тариф. Python устанавливать не нужно.
 
-1. Скачайте `ScreenAnswer.exe` и положите в отдельную папку, например в «Документы».
+1. Скачайте [`ScreenAnswer.exe`](https://github.com/ryamyaupo/screen-answer/releases/latest/download/ScreenAnswer.exe) и положите в отдельную папку, например в «Документы».
 2. Запустите. При первом запуске откроется окно: выберите сервис, создайте ключ по ссылке и вставьте его.
 3. Наведите курсор на текст вопроса, зажмите правый Alt и нажмите пробел.
 
