@@ -1,8 +1,8 @@
 # Screen Answer
 
-<p align="center">
-  <a href="https://github.com/ryamyaupo/screen-answer/releases/latest/download/ScreenAnswer.exe"><img src="assets/download.svg" width="640" alt="Скачать ScreenAnswer.exe"></a>
-</p>
+<a href="https://github.com/ryamyaupo/screen-answer/releases/latest/download/ScreenAnswer.exe"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/download-dark.svg"><img src="assets/download-light.svg" width="250" alt="Скачать для Windows"></picture></a>
+
+<sub>Windows 10/11 · установка не нужна · <a href="https://github.com/ryamyaupo/screen-answer/releases">все версии</a></sub>
 
 Снимает область экрана или активное окно по горячей клавише, отправляет снимок в Vision-модель выбранного сервиса (Groq, Google Gemini, OpenAI, Claude, OpenRouter или другой) и показывает номер варианта цветом иконки в трее и цифрой в мини-баре. Windows 10/11, Python 3.11+.
 
