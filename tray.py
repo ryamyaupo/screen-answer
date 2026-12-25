@@ -99,9 +99,6 @@ class Tray(QObject):
         self._icon.setIcon(self._icons[state])
         self._icon.setToolTip(fit_tooltip(text))
 
-    def tooltip(self) -> str:
-        return self._icon.toolTip()
-
     def set_mode(self, mode: str) -> None:
         self._mode_action.setText("Режим: " + MODE_NAMES[mode])
 

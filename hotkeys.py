@@ -170,9 +170,6 @@ class HotkeyManager(QObject):
         user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
         self._thread.join(2)
 
-    def is_running(self) -> bool:
-        return self._thread.is_alive()
-
     def _run(self) -> None:
         msg = wintypes.MSG()
         self._thread_id = kernel32.GetCurrentThreadId()

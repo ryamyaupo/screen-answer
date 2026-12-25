@@ -4,7 +4,6 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-import httpx
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QLabel, QLineEdit, QVBoxLayout,
@@ -27,6 +26,8 @@ def save_key(key: str, path: Path = ENV_PATH, name: str = "GROQ_API_KEY") -> Non
 
 def check_key(key: str, url: str = GROQ_URL, provider: str = "groq") -> str:
     """Пустая строка, если ключ принят или проверить не удалось; иначе текст ошибки."""
+    import httpx  # загружается долго, поэтому не при запуске программы
+
     headers = {"Authorization": f"Bearer {key}"}
     if provider == "gemini":
         headers = {"x-goog-api-key": key}

@@ -1,7 +1,6 @@
 """Точка входа: связывает хоткеи, захват, модель и интерфейс."""
 from __future__ import annotations
 
-import asyncio
 import logging
 import math
 import os
@@ -70,6 +69,7 @@ class App(QObject):
     waiting = pyqtSignal(int, float)
     answered = pyqtSignal(int, object)
     failed = pyqtSignal(int, str, str, float)
+    loaded = pyqtSignal()  # фоновая загрузка закончена
 
     def __init__(self):
         super().__init__()
@@ -101,7 +101,6 @@ class App(QObject):
         self._reset_timer.timeout.connect(self._reset_indicator)
 
         self.client = LLMClient(load_api_settings(), self.config["llm"])
-        self.worker = Worker()
         self.bar = AnswerBar(self.config["bar"])
         self.tray = Tray(self.config["display_mode"] in ("tray", "both"), self.mode)
         self.selector = capture.RegionSelector()
@@ -111,6 +110,7 @@ class App(QObject):
         self.waiting.connect(self._on_waiting)
         self.answered.connect(self._on_answered)
         self.failed.connect(self._on_failed)
+        self.loaded.connect(self.hotkeys.start)
         self.selector.selected.connect(self.start_request)
         self.bar.clicked.connect(self.toggle_full)
         self.bar.menu_requested.connect(self.tray.menu.popup)
@@ -136,12 +136,31 @@ class App(QObject):
             self._session_filter = cleanup.SessionEndFilter(self._on_session_end)
             QApplication.instance().installNativeEventFilter(self._session_filter)
 
-        self.worker.start()
-        self.hotkeys.start()
         if config_error:
             self._status("error", config_error, config_error)
         else:
             self._status("idle", "Готов", "Готов")
+
+    def start(self) -> None:
+        """Вызывается, когда иконка уже на экране: загружает остальное и включает горячие клавиши."""
+        global asyncio
+        import asyncio  # загружается долго, а для показа иконки не нужен
+
+        self.worker = Worker()
+        self.worker.start()
+        self.worker.submit(self._warm_up())
+
+    async def _warm_up(self) -> None:
+        """Готовит первый запрос заранее, чтобы он был таким же быстрым, как следующие."""
+        try:
+            await self.client.warm_up()
+            capture.warm_up()
+        except Exception:
+            # То же самое загрузится при первом запросе, и ошибку покажет уже он.
+            log.warning("Ошибка фоновой загрузки", exc_info=True)
+        finally:
+            # Хуки клавиатуры и мыши ставятся последними: во время загрузки они тормозили бы ввод.
+            self.loaded.emit()
 
     # --- команды ---
 
@@ -175,7 +194,7 @@ class App(QObject):
         if self.selector.is_active() or not self._can_send():
             return
         try:
-            self.start_request(capture.window_rect(capture.foreground_window()))
+            self.start_request(capture.window_rect(capture.foreground_window()), overlay=False)
         except capture.CaptureError as exc:
             self._status("error", str(exc), str(exc))
 
@@ -187,6 +206,7 @@ class App(QObject):
             self.start_request(
                 capture.cursor_rect(options["cursor_radius_x"], options["cursor_radius_y"]),
                 capture.cursor_pos(),
+                overlay=False,
             )
         except capture.CaptureError as exc:
             self._status("error", str(exc), str(exc))
@@ -198,7 +218,10 @@ class App(QObject):
         else:
             self.capture_cursor()
 
-    def start_request(self, rect: capture.Rect, marker: tuple[int, int] | None = None) -> None:
+    def start_request(
+        self, rect: capture.Rect, marker: tuple[int, int] | None = None, overlay: bool = True
+    ) -> None:
+        """overlay — перед снимком на экране была рамка выделения."""
         if not self._can_send():
             return
         self._notice_timer.stop()
@@ -206,10 +229,12 @@ class App(QObject):
         self.request_id += 1
         self.answer = None
         self.expanded = False
+        # Пауза нужна, только если с экрана что-то убирается: рамка выделения или бар.
+        delay = HIDE_DELAY_SEC if overlay or self.bar.isVisible() else 0
         self.bar.hide_bar()  # чтобы бар не попал в снимок
         self.tray.set_state("loading", "...")
         self._request_mode = self.mode
-        self._future = self.worker.submit(self._process(self.request_id, rect, self.mode, marker))
+        self._future = self.worker.submit(self._process(self.request_id, rect, self.mode, marker, delay))
 
     async def _ask(self, number: int, image: bytes, mime: str, mode: str) -> Answer:
         """Запрос с повторами того же снимка: после лимита, временного сбоя или обрыва рассуждений."""
@@ -237,12 +262,12 @@ class App(QObject):
         raise AssertionError("недостижимо")
 
     async def _process(
-        self, number: int, rect: capture.Rect, mode: str, marker: tuple[int, int] | None
+        self, number: int, rect: capture.Rect, mode: str, marker: tuple[int, int] | None, delay: float
     ) -> None:
         options = self.config["capture"]
         try:
             self.client.check()
-            await asyncio.sleep(HIDE_DELAY_SEC)
+            await asyncio.sleep(delay)
             image, mime = await asyncio.to_thread(
                 capture.grab,
                 rect,
@@ -448,6 +473,8 @@ def main() -> int:
         return 0
     controller = App()
     app.aboutToQuit.connect(controller.shutdown)
+    app.processEvents()  # нарисовать иконку и бар до загрузки тяжёлых библиотек
+    controller.start()
     # Пустой таймер даёт Python обработать Ctrl+C в консоли, пока работает цикл Qt.
     signal.signal(signal.SIGINT, lambda *_: app.quit())
     pulse = QTimer()

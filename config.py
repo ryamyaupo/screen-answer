@@ -90,7 +90,6 @@ DEFAULTS: dict = {
 }
 
 GROQ_URL = PROVIDERS["groq"].base_url
-GROQ_MODEL = PROVIDERS["groq"].model
 KEY_NAMES = tuple(provider.key_name for provider in PROVIDERS.values())
 API_NAMES = (
     "API_PROVIDER", "API_BASE_URL", "MODEL_NAME", "REQUEST_TIMEOUT_SEC",

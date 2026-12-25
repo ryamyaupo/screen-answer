@@ -11,8 +11,6 @@ import ctypes
 import io
 from ctypes import wintypes
 
-import mss
-from PIL import Image, ImageDraw
 from PyQt6.QtCore import QObject, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QGuiApplication, QPainter, QPen
 from PyQt6.QtWidgets import QWidget
@@ -104,6 +102,15 @@ def window_rect(hwnd: int | None) -> Rect:
     return rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
 
 
+def warm_up() -> None:
+    """Загружает библиотеки снимка заранее, чтобы первый снимок был таким же быстрым, как следующие."""
+    import mss
+    from PIL import Image, ImageDraw  # noqa: F401 — ImageDraw понадобится в grab
+
+    Image.preinit()  # кодеки JPEG и PNG
+    mss.MSS().close()  # внутри — запрос версии Windows, медленный только в первый раз
+
+
 def grab(
     rect: Rect,
     max_width: int = 0,
@@ -115,9 +122,12 @@ def grab(
 
     marker — точка экрана, которую нужно обвести кольцом, чтобы модель знала место курсора.
     """
+    import mss
+    from PIL import Image, ImageDraw
+
     dwmapi.DwmFlush()  # дождаться кадра, в котором рамка и бар уже скрыты
     try:
-        with mss.mss() as screen:
+        with mss.MSS() as screen:
             desk = screen.monitors[0]
             left = max(rect[0], desk["left"])
             top = max(rect[1], desk["top"])
@@ -126,7 +136,7 @@ def grab(
             if right - left < 1 or bottom - top < 1:
                 raise CaptureError("Err: empty area")
             shot = screen.grab({"left": left, "top": top, "width": right - left, "height": bottom - top})
-            image = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+            image = Image.frombytes("RGB", shot.size, shot.raw, "raw", "BGRX")
     except mss.exception.ScreenShotError as exc:
         raise CaptureError("Err: capture") from exc
     if marker:

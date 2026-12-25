@@ -1,17 +1,18 @@
 """Запрос к Vision-модели: OpenAI-совместимые API, Gemini и Claude."""
 from __future__ import annotations
 
-import asyncio
 import base64
 import json
 import math
 import re
 from dataclasses import dataclass
-
-import httpx
+from typing import TYPE_CHECKING
 
 from config import ApiSettings
 from providers import CLAUDE_VERSION, PROVIDERS
+
+if TYPE_CHECKING:
+    import httpx  # только для подсказок типов: загружается в warm_up, чтобы не задерживать запуск
 
 
 class LLMError(Exception):
@@ -110,11 +111,27 @@ class LLMClient:
         if not api.model:
             raise LLMError(f"Err: no {known.model_name}", "Не указана модель. " + where)
 
+    async def warm_up(self) -> None:
+        """Загружает сетевые библиотеки заранее. Соединений не открывает.
+
+        Клиент здесь временный: рабочий создаётся при первом запросе, чтобы учесть системный прокси,
+        включённый уже после запуска программы.
+        """
+        import anyio
+        import httpx
+
+        await httpx.AsyncClient(timeout=None).aclose()
+        await anyio.sleep(0)  # поддержку asyncio httpx загрузил бы только при первом соединении
+
     async def ask(self, image: bytes, mime: str, mode: str, effort: str | None = None, strict_json: bool = True) -> Answer:
         """effort заменяет llm.reasoning_effort для одного запроса (только Groq).
 
         strict_json=False убирает и необязательные параметры: их набор зависит от модели.
         """
+        import asyncio
+
+        import httpx
+
         self.check()
         api = self._api
         encoded = base64.b64encode(image).decode("ascii")

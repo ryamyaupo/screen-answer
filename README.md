@@ -171,7 +171,7 @@
 .\.venv\Scripts\python.exe -m PyInstaller ScreenAnswer.spec
 ```
 
-Готовый файл — `dist\ScreenAnswer.exe`. Передавайте только его, без вашего `.env`. Файл сборки `ScreenAnswer.spec` уже выкидывает лишние части Qt, добавляет значок `assets/icon.ico` и метаданные `assets/version.txt` и отключает UPX, поэтому файл меньше и реже вызывает ложные срабатывания антивирусов. Значок перерисовывается командой `.\.venv\Scripts\python.exe assets/make_icon.py`.
+Готовый файл — `dist\ScreenAnswer.exe`. Передавайте только его, без вашего `.env`. Файл сборки `ScreenAnswer.spec` уже выкидывает лишние части Qt, Pillow и стандартной библиотеки Python, добавляет значок `assets/icon.ico` и метаданные `assets/version.txt` и отключает UPX, поэтому файл меньше и реже вызывает ложные срабатывания антивирусов. Значок перерисовывается командой `.\.venv\Scripts\python.exe assets/make_icon.py`.
 
 ### Меньше ложных срабатываний антивирусов
 
