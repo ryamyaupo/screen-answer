@@ -20,14 +20,15 @@ from config import ANSWER_MODES, CONFIG_PATH, DEBUG_DIR, icon_hidden, load_api_s
 from hotkeys import HotkeyManager
 from key_dialog import ask_key
 from llm_client import Answer, LLMClient, LLMError
-from look_dialog import ask_look
+from settings_dialog import ask_settings
 from tray import Tray
 from ui_bar import AnswerBar
 
 log = logging.getLogger("screen_answer")
 NOTICE_MS = 2500
-WAIT_MARK = "X"  # пауза или лимит; срок виден в подсказке иконки
-ERROR_MARK = "E"  # любая ошибка; причина — в подсказке иконки и по клику на бар
+WAIT_MARK = "X"  # пауза между вопросами; срок виден в подсказке иконки
+LIMIT_MARK = "L"  # лимит сервиса (429); срок тоже в подсказке
+ERROR_MARK = "E"  # любая другая ошибка; причина — в подсказке иконки и по клику на бар
 MAX_ATTEMPTS = 4
 MAX_AUTO_WAIT_SEC = 60  # дольше этого лимит Groq не пережидается, а показывается
 RETRY_DELAY_SEC = 1.5
@@ -93,6 +94,7 @@ class App(QObject):
         self._future = None
         self._stopped = False
         self._next_allowed = 0.0  # время time.monotonic(), раньше которого запрос не уйдёт
+        self._limit_until = 0.0  # до этого времени ждать велит сервис, а не пауза программы
         self._last = ("idle", "Готов", "Готов")
         self._notice_timer = QTimer(self)
         self._notice_timer.setSingleShot(True)
@@ -121,7 +123,7 @@ class App(QObject):
         self.tray.toggle_mode.connect(self.toggle_mode)
         self.tray.copy_answer.connect(self.copy_answer)
         self.tray.change_key.connect(self.change_key)
-        self.tray.change_look.connect(self.change_look)
+        self.tray.change_settings.connect(self.change_settings)
         self.tray.open_config.connect(self.open_config)
         self.tray.cancel_delete.connect(self.cancel_delete)
         self.tray.quit_requested.connect(QApplication.quit)
@@ -188,9 +190,11 @@ class App(QObject):
         """Не даёт отправить второй запрос во время первого и раньше паузы."""
         if self._future is not None:
             return False
-        wait = self._next_allowed - time.monotonic()
+        now = time.monotonic()
+        wait = self._next_allowed - now
         if wait > 0:
-            self._notice(f"Пауза: {math.ceil(wait)} с")
+            name, mark = ("Лимит", LIMIT_MARK) if now < self._limit_until else ("Пауза", WAIT_MARK)
+            self._notice(f"{name}: {math.ceil(wait)} с", mark)
             return False
         return True
 
@@ -324,7 +328,7 @@ class App(QObject):
 
     def copy_answer(self) -> None:
         if self.answer is not None:
-            # Одна буква E в буфере бесполезна: при ошибке копируется причина.
+            # Одна буква в буфере бесполезна: при ошибке копируется причина.
             full = self.expanded or self.answer.full.startswith("Err:")
             text = self.answer.full if full else self.answer.short
             QGuiApplication.clipboard().setText(text)
@@ -337,11 +341,13 @@ class App(QObject):
                 self.tray.set_visible(was_hidden or not self.config["hotkeys"]["toggle_bar"])
             self.client.set_api(load_api_settings())
             # Долгий лимит прежнего сервиса к новому не относится, обычная пауза остаётся.
+            self._limit_until = 0.0
             self._next_allowed = min(self._next_allowed, time.monotonic() + self.config["cooldown_sec"])
 
-    def change_look(self) -> None:
-        if look := ask_look(self.config["bar"]):
-            self.bar.set_look(*look)
+    def change_settings(self) -> None:
+        if chosen := ask_settings(self.config):
+            style, position, self.config["cooldown_sec"] = chosen  # новая пауза — со следующего вопроса
+            self.bar.set_look(style, position)
 
     def _check_delete(self) -> None:
         if time.time() >= self._delete_at:
@@ -384,9 +390,9 @@ class App(QObject):
         if self.show_bar:
             self.bar.show_bar(auto_hide=state != "loading")
 
-    def _error(self, status: str, detail: str = "") -> None:
-        """На экране только E, причина открывается так же, как полный ответ."""
-        self.answer = Answer(ERROR_MARK, f"{status}\n{detail}" if detail else status)
+    def _error(self, status: str, detail: str = "", mark: str = ERROR_MARK) -> None:
+        """На экране только буква, причина открывается так же, как полный ответ."""
+        self.answer = Answer(mark, f"{status}\n{detail}" if detail else status)
         self.expanded = False
         self._status("error", self.answer.short, self.answer.full)
 
@@ -398,13 +404,13 @@ class App(QObject):
         limits = self.client.limits if state == "error" else ""
         self.tray.set_state(state, "\n".join(filter(None, (short, limits))))
 
-    def _notice(self, text: str) -> None:
+    def _notice(self, text: str, mark: str = WAIT_MARK) -> None:
         """Короткое сообщение, после которого возвращается прежний ответ."""
         if not self._notice_timer.isActive():
             self._hide_after_notice = not self.bar.isVisible()
         self.tray.set_state(self._last[0], text)
         if self.show_bar:
-            self.bar.set_content(WAIT_MARK, WAIT_MARK, False)
+            self.bar.set_content(mark, mark, False)
             self.bar.show_bar(auto_hide=False)
         self._notice_timer.start(NOTICE_MS)
 
@@ -424,10 +430,11 @@ class App(QObject):
 
     def _on_waiting(self, number: int, seconds: float) -> None:
         if number == self.request_id:
+            self._limit_until = time.monotonic() + seconds
             self._next_allowed = max(
                 self._next_allowed, time.monotonic() + seconds + self.config["cooldown_sec"]
             )
-            self._status("loading", WAIT_MARK, WAIT_MARK)
+            self._status("loading", LIMIT_MARK, LIMIT_MARK)
             self.tray.set_state("loading", f"Лимит, повтор через {math.ceil(seconds)} с")
 
     def _on_answered(self, number: int, answer: Answer) -> None:
@@ -441,10 +448,12 @@ class App(QObject):
     def _on_failed(self, number: int, status: str, detail: str, retry_after: float) -> None:
         if number == self.request_id:
             self._future = None
+            mark = LIMIT_MARK if status == "Err: 429" else ERROR_MARK
             if retry_after:
+                self._limit_until = time.monotonic() + retry_after
                 self._next_allowed = max(self._next_allowed, time.monotonic() + retry_after)
                 status += f", пауза {math.ceil(retry_after)} с"
-            self._error(status, detail)
+            self._error(status, detail, mark)
             self._start_reset()
 
     def _start_reset(self) -> None:

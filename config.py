@@ -22,7 +22,7 @@ DEBUG_DIR = APP_DIR / "debug"
 DEFAULTS: dict = {
     "display_mode": "both",
     "answer_mode": "digit",
-    "cooldown_sec": 10,
+    "cooldown_sec": 4,
     "hotkeys": {
         "capture_region": "Ctrl+Alt+S",
         "capture_window": "Ctrl+Alt+A",
@@ -118,10 +118,18 @@ def _merge(base: dict, override: dict) -> dict:
     return base
 
 
-def _upgrade_bar(bar: object) -> None:
-    """До версии 1.7 бар стоял с отступом от угла, и он записан в файл. Свой отступ пользователя не меняется."""
-    if isinstance(bar, dict) and "style" not in bar and (bar.get("offset_x"), bar.get("offset_y")) == (12, 8):
+def _upgrade(user: dict) -> None:
+    """Заменяет прежние значения по умолчанию, записанные в файл до версии 1.7. Свои значения не меняются."""
+    bar = user.setdefault("bar", {})
+    if not isinstance(bar, dict):
+        raise ValueError("bar: ожидается объект")
+    if "style" in bar:
+        return  # файл уже новый: 10 секунд или отступ в нём выбраны намеренно
+    bar["style"] = "default"
+    if (bar.get("offset_x"), bar.get("offset_y")) == (12, 8):
         bar.update(offset_x=0, offset_y=0)
+    if user.get("cooldown_sec") == 10:
+        user["cooldown_sec"] = DEFAULTS["cooldown_sec"]
 
 
 def load_config(path: Path = CONFIG_PATH) -> tuple[dict, str | None]:
@@ -135,7 +143,7 @@ def load_config(path: Path = CONFIG_PATH) -> tuple[dict, str | None]:
         user = json.loads(path.read_text(encoding="utf-8-sig"))
         if not isinstance(user, dict):
             raise ValueError("ожидается объект JSON")
-        _upgrade_bar(user.get("bar"))
+        _upgrade(user)
         _merge(config, user)
         for section, default in DEFAULTS.items():
             if isinstance(default, dict) and not isinstance(config[section], dict):
@@ -174,6 +182,7 @@ def _edit_config(change, path: Path) -> None:
     user = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else copy.deepcopy(DEFAULTS)
     if not isinstance(user, dict):
         raise ValueError("ожидается объект JSON")
+    _upgrade(user)
     change(user)
     path.write_text(json.dumps(user, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
@@ -182,12 +191,10 @@ def hide_icon(hide: bool, path: Path = CONFIG_PATH) -> None:
     _edit_config(lambda user: user.update(display_mode="bar" if hide else "both"), path)
 
 
-def set_bar_look(style: str, position: str, path: Path = CONFIG_PATH) -> None:
+def save_settings(style: str, position: str, cooldown: float, path: Path = CONFIG_PATH) -> None:
     def change(user: dict) -> None:
-        if not isinstance(user.setdefault("bar", {}), dict):
-            raise ValueError("bar: ожидается объект")
-        _upgrade_bar(user["bar"])  # после записи style файл уже не отличить от нового
         user["bar"].update(style=style, position=position)
+        user["cooldown_sec"] = cooldown
 
     _edit_config(change, path)
 

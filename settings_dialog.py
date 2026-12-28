@@ -1,13 +1,14 @@
-"""Окно выбора вида ответа (три готовые настройки с примерами на разном фоне) и его места на экране."""
+"""Окно настроек: вид ответа с примерами на разном фоне, место на экране и пауза между вопросами."""
 from __future__ import annotations
 
 from PyQt6.QtCore import QRectF, QSize, Qt
 from PyQt6.QtGui import QColor, QPainter
 from PyQt6.QtWidgets import (
-    QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QLabel, QRadioButton, QVBoxLayout, QWidget,
+    QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QLabel, QRadioButton, QSpinBox,
+    QVBoxLayout, QWidget,
 )
 
-from config import set_bar_look
+from config import save_settings
 from ui_bar import text_look
 
 STYLES = {
@@ -23,6 +24,7 @@ PLACES = {
     "center": "Центр экрана",
     "bottom_center": "Внизу посередине",
 }
+MAX_COOLDOWN = 120
 BACKGROUNDS = ("#FFFFFF", "#8FB8DE", "#1E1E1E")
 
 
@@ -46,10 +48,11 @@ class Example(QWidget):
             painter.drawText(cell, Qt.AlignmentFlag.AlignCenter, "3")
 
 
-class LookDialog(QDialog):
-    def __init__(self, options: dict):
+class SettingsDialog(QDialog):
+    def __init__(self, config: dict):
+        options = config["bar"]
         super().__init__(None, Qt.WindowType.WindowStaysOnTopHint)
-        self.setWindowTitle("Screen Answer — вид ответа")
+        self.setWindowTitle("Screen Answer — настройки")
         self.setMinimumWidth(440)
         # Без этого Qt красит пустой кружок в синий, и он похож на отмеченный.
         self.setStyleSheet(
@@ -73,8 +76,19 @@ class LookDialog(QDialog):
         for name, title in PLACES.items():
             self.place.addItem(title, name)
         self.place.setCurrentIndex(max(0, self.place.findData(options["position"])))
-        places = QFormLayout()
-        places.addRow("Где показывать:", self.place)
+        self._cooldown = config["cooldown_sec"]
+        self.cooldown = QSpinBox()
+        self.cooldown.setRange(0, max(MAX_COOLDOWN, round(self._cooldown)))
+        self.cooldown.setSuffix(" с")
+        self.cooldown.setValue(round(self._cooldown))
+        limits = QLabel(
+            "У сервисов есть свои лимиты в минуту. Если спрашивать слишком часто, программа покажет L и подождёт сама."
+        )
+        limits.setWordWrap(True)
+        form = QFormLayout()
+        form.addRow("Где показывать:", self.place)
+        form.addRow("Пауза между вопросами:", self.cooldown)
+        form.addRow(limits)
         self.error = QLabel()
         self.error.setStyleSheet("color: #D93025;")
         self.error.setWordWrap(True)
@@ -85,18 +99,20 @@ class LookDialog(QDialog):
         box.rejected.connect(self.reject)
         layout = QVBoxLayout(self)
         layout.addLayout(grid)
-        layout.addLayout(places)
+        layout.addLayout(form)
         layout.addWidget(self.error)
         layout.addWidget(box)
 
-    def chosen(self) -> tuple[str, str]:
-        """Вид и место."""
+    def chosen(self) -> tuple[str, str, float]:
+        """Вид, место и пауза."""
         style = next(name for name, button in self.buttons.items() if button.isChecked())
-        return style, self.place.currentData()
+        # Дробная пауза из config.json не округляется, пока её не поменяли в окне.
+        same = self.cooldown.value() == round(self._cooldown)
+        return style, self.place.currentData(), self._cooldown if same else self.cooldown.value()
 
     def accept(self) -> None:
         try:
-            set_bar_look(*self.chosen())
+            save_settings(*self.chosen())
         except ValueError:
             self.error.setText("В файле config.json ошибка. Исправьте или удалите этот файл.")
             return
@@ -106,7 +122,7 @@ class LookDialog(QDialog):
         super().accept()
 
 
-def ask_look(options: dict) -> tuple[str, str] | None:
-    """Выбранные вид и место или None, если окно закрыли без сохранения."""
-    dialog = LookDialog(options)
+def ask_settings(config: dict) -> tuple[str, str, float] | None:
+    """Выбранные вид, место и пауза или None, если окно закрыли без сохранения."""
+    dialog = SettingsDialog(config)
     return dialog.chosen() if dialog.exec() == QDialog.DialogCode.Accepted else None
