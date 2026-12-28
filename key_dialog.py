@@ -10,13 +10,15 @@ from PyQt6.QtWidgets import (
 )
 
 import cleanup
-from config import ENV_PATH, GROQ_URL, load_api_settings, save_env
+from config import ENV_PATH, GROQ_URL, hide_icon, icon_hidden, load_api_settings, save_env
 from providers import CLAUDE_VERSION, PROVIDERS
 
 BLOCKED = (
     "Эта сеть перехватывает соединение с сервисом: его сертификат ненастоящий, поэтому ключ не отправлен. "
     "Выберите другой сервис или спросите администратора сети."
 )
+
+NOT_SAVED = "Не удалось сохранить настройки рядом с программой. Перенесите её, например, в папку «Документы»."
 
 
 def save_key(key: str, path: Path = ENV_PATH, name: str = "GROQ_API_KEY") -> None:
@@ -81,6 +83,19 @@ class KeyDialog(QDialog):
             "QCheckBox::indicator:unchecked { width: 13px; height: 13px; border: 1px solid #909090; }"
         )
         self.auto_delete.setVisible(first_run and cleanup.available())
+        self.hide_icon = QCheckBox("Скрыть кружок возле часов (для продвинутых пользователей)")
+        self.hide_icon.setStyleSheet(self.auto_delete.styleSheet())
+        self.hide_icon.setChecked(icon_hidden())
+        self.hide_warning = QLabel(
+            "<b>Внимание: программой будет сложно пользоваться.</b> Не будет видно, запущена ли она и сколько "
+            "ждать при паузе (X).<br>Меню, выход и возврат кружка: нажмите Ctrl+Alt+H, затем правой кнопкой мыши "
+            "по бледной надписи там, где появляется ответ. Кружок возвращается здесь же, в «Сервис и ключ…»."
+        )
+        dark = self.palette().window().color().lightness() < 128
+        self.hide_warning.setStyleSheet(f"color: {'#FF9E94' if dark else '#C5221F'};")
+        self.hide_warning.setWordWrap(True)
+        self.hide_warning.setVisible(self.hide_icon.isChecked())
+        self.hide_icon.toggled.connect(self.hide_warning.setVisible)
         buttons = QDialogButtonBox()
         buttons.addButton("Сохранить", QDialogButtonBox.ButtonRole.AcceptRole)
         buttons.addButton("Отмена", QDialogButtonBox.ButtonRole.RejectRole)
@@ -95,7 +110,7 @@ class KeyDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
         layout.addLayout(self.form)
-        for widget in (self.error, hint, self.auto_delete, buttons):
+        for widget in (self.error, hint, self.auto_delete, self.hide_icon, self.hide_warning, buttons):
             layout.addWidget(widget)
         self.service.setCurrentIndex(max(0, self.service.findData(load_api_settings().provider)))
         self.service.currentIndexChanged.connect(self._show_service)
@@ -141,6 +156,15 @@ class KeyDialog(QDialog):
                 self.error.setText(problem)
                 return
         try:
+            if self.hide_icon.isChecked() != icon_hidden():
+                hide_icon(self.hide_icon.isChecked())
+        except ValueError:
+            self.error.setText("В файле config.json ошибка, поэтому кружок не изменить. Исправьте или удалите этот файл.")
+            return
+        except OSError:
+            self.error.setText(NOT_SAVED)
+            return
+        try:
             if key:
                 save_key(key, name=provider.key_name)
             if not provider.base_url:
@@ -150,9 +174,7 @@ class KeyDialog(QDialog):
             if self.auto_delete.isChecked():
                 cleanup.schedule()
         except OSError:
-            self.error.setText(
-                "Не удалось сохранить ключ рядом с программой. Перенесите её, например, в папку «Документы»."
-            )
+            self.error.setText(NOT_SAVED)
             return
         super().accept()
 

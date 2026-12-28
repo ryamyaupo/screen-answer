@@ -67,6 +67,7 @@ class Tray(QObject):
     toggle_mode = pyqtSignal()
     copy_answer = pyqtSignal()
     change_key = pyqtSignal()
+    change_look = pyqtSignal()
     open_config = pyqtSignal()
     cancel_delete = pyqtSignal()
     quit_requested = pyqtSignal()
@@ -79,6 +80,7 @@ class Tray(QObject):
         self._mode_action = self.menu.addAction("", self.toggle_mode.emit)
         self.menu.addAction("Скопировать ответ", self.copy_answer.emit)
         self.menu.addAction("Сервис и ключ…", self.change_key.emit)
+        self.menu.addAction("Вид ответа…", self.change_look.emit)
         self.menu.addAction("Открыть config.json", self.open_config.emit)
         self._delete_action = self.menu.addAction("", self.cancel_delete.emit)
         self.set_delete_time("")
@@ -106,6 +108,9 @@ class Tray(QObject):
         """Пустая строка — автоудаление не заказано."""
         self._delete_action.setText(f"Отменить автоудаление (в {text})")
         self._delete_action.setVisible(bool(text))
+
+    def set_visible(self, visible: bool) -> None:
+        self._icon.setVisible(visible)
 
     def hide(self) -> None:
         self._icon.hide()

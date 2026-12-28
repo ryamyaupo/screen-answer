@@ -16,10 +16,11 @@ from PyQt6.QtWidgets import QApplication, QMessageBox
 
 import capture
 import cleanup
-from config import ANSWER_MODES, CONFIG_PATH, DEBUG_DIR, load_api_settings, load_config
+from config import ANSWER_MODES, CONFIG_PATH, DEBUG_DIR, icon_hidden, load_api_settings, load_config
 from hotkeys import HotkeyManager
 from key_dialog import ask_key
 from llm_client import Answer, LLMClient, LLMError
+from look_dialog import ask_look
 from tray import Tray
 from ui_bar import AnswerBar
 
@@ -103,7 +104,8 @@ class App(QObject):
 
         self.client = LLMClient(load_api_settings(), self.config["llm"])
         self.bar = AnswerBar(self.config["bar"])
-        self.tray = Tray(self.config["display_mode"] in ("tray", "both"), self.mode)
+        # Без иконки меню открывается только через бар; если и его клавиши отключены, иконка остаётся.
+        self.tray = Tray(self.config["display_mode"] != "bar" or not self.config["hotkeys"]["toggle_bar"], self.mode)
         self.selector = capture.RegionSelector()
         self.hotkeys = HotkeyManager(self.config["hotkeys"])
 
@@ -119,11 +121,12 @@ class App(QObject):
         self.tray.toggle_mode.connect(self.toggle_mode)
         self.tray.copy_answer.connect(self.copy_answer)
         self.tray.change_key.connect(self.change_key)
+        self.tray.change_look.connect(self.change_look)
         self.tray.open_config.connect(self.open_config)
         self.tray.cancel_delete.connect(self.cancel_delete)
         self.tray.quit_requested.connect(QApplication.quit)
         self.hotkeys.triggered.connect(self._on_hotkey)
-        self.hotkeys.failed.connect(self._error)
+        self.hotkeys.failed.connect(self._on_hotkeys_failed)
 
         self.erase_on_exit = False
         self._delete_at = cleanup.deadline()
@@ -175,6 +178,11 @@ class App(QObject):
             "copy_answer": self.copy_answer,
             "toggle_full": self.toggle_full,
         }.get(action, lambda: None)()
+
+    def _on_hotkeys_failed(self, text: str) -> None:
+        if str(self.config["hotkeys"]["toggle_bar"]) in text:
+            self.tray.set_visible(True)  # иначе до меню и выхода было бы не добраться
+        self._error(text)
 
     def _can_send(self) -> bool:
         """Не даёт отправить второй запрос во время первого и раньше паузы."""
@@ -322,10 +330,18 @@ class App(QObject):
             QGuiApplication.clipboard().setText(text)
 
     def change_key(self) -> None:
+        was_hidden = icon_hidden()
         if ask_key():
+            if icon_hidden() != was_hidden:
+                self.show_bar = True
+                self.tray.set_visible(was_hidden or not self.config["hotkeys"]["toggle_bar"])
             self.client.set_api(load_api_settings())
             # Долгий лимит прежнего сервиса к новому не относится, обычная пауза остаётся.
             self._next_allowed = min(self._next_allowed, time.monotonic() + self.config["cooldown_sec"])
+
+    def change_look(self) -> None:
+        if look := ask_look(self.config["bar"]):
+            self.bar.set_look(*look)
 
     def _check_delete(self) -> None:
         if time.time() >= self._delete_at:
@@ -471,7 +487,8 @@ def main() -> int:
     lock = QLockFile(QDir.temp().filePath("screen-answer.lock"))
     lock.setStaleLockTime(0)
     if not lock.tryLock(100):
-        QMessageBox.information(None, "Screen Answer", "Программа уже запущена. Иконка — возле часов.")
+        where = "Кружок скрыт. Меню: Ctrl+Alt+H, затем правый клик по надписи." if icon_hidden() else "Иконка — возле часов."
+        QMessageBox.information(None, "Screen Answer", "Программа уже запущена. " + where)
         return 1
     delete_at = cleanup.deadline()
     if delete_at is not None and time.time() >= delete_at:
