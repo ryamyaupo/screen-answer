@@ -26,6 +26,7 @@ from ui_bar import AnswerBar
 log = logging.getLogger("screen_answer")
 NOTICE_MS = 2500
 WAIT_MARK = "X"  # пауза или лимит; срок виден в подсказке иконки
+ERROR_MARK = "E"  # любая ошибка; причина — в подсказке иконки и по клику на бар
 MAX_ATTEMPTS = 4
 MAX_AUTO_WAIT_SEC = 60  # дольше этого лимит Groq не пережидается, а показывается
 RETRY_DELAY_SEC = 1.5
@@ -122,7 +123,7 @@ class App(QObject):
         self.tray.cancel_delete.connect(self.cancel_delete)
         self.tray.quit_requested.connect(QApplication.quit)
         self.hotkeys.triggered.connect(self._on_hotkey)
-        self.hotkeys.failed.connect(lambda text: self._status("error", text, text))
+        self.hotkeys.failed.connect(self._error)
 
         self.erase_on_exit = False
         self._delete_at = cleanup.deadline()
@@ -137,7 +138,7 @@ class App(QObject):
             QApplication.instance().installNativeEventFilter(self._session_filter)
 
         if config_error:
-            self._status("error", config_error, config_error)
+            self._error(config_error)
         else:
             self._status("idle", "Готов", "Готов")
 
@@ -196,7 +197,7 @@ class App(QObject):
         try:
             self.start_request(capture.window_rect(capture.foreground_window()), overlay=False)
         except capture.CaptureError as exc:
-            self._status("error", str(exc), str(exc))
+            self._error(str(exc))
 
     def capture_cursor(self) -> None:
         if self.selector.is_active() or not self._can_send():
@@ -209,7 +210,7 @@ class App(QObject):
                 overlay=False,
             )
         except capture.CaptureError as exc:
-            self._status("error", str(exc), str(exc))
+            self._error(str(exc))
 
     def capture_cursor_mouse(self) -> None:
         # При выделении области правая кнопка — отмена, а хук её уже перехватил.
@@ -315,7 +316,9 @@ class App(QObject):
 
     def copy_answer(self) -> None:
         if self.answer is not None:
-            text = self.answer.full if self.expanded else self.answer.short
+            # Одна буква E в буфере бесполезна: при ошибке копируется причина.
+            full = self.expanded or self.answer.full.startswith("Err:")
+            text = self.answer.full if full else self.answer.short
             QGuiApplication.clipboard().setText(text)
 
     def change_key(self) -> None:
@@ -365,8 +368,16 @@ class App(QObject):
         if self.show_bar:
             self.bar.show_bar(auto_hide=state != "loading")
 
+    def _error(self, status: str, detail: str = "") -> None:
+        """На экране только E, причина открывается так же, как полный ответ."""
+        self.answer = Answer(ERROR_MARK, f"{status}\n{detail}" if detail else status)
+        self.expanded = False
+        self._status("error", self.answer.short, self.answer.full)
+
     def _update_tray(self) -> None:
-        state, short, _ = self._last
+        state, short, full = self._last
+        if state == "error":
+            short = full.splitlines()[0]
         # С готовой цифрой подсказка содержит только её; остаток лимитов виден при ошибке и в логе.
         limits = self.client.limits if state == "error" else ""
         self.tray.set_state(state, "\n".join(filter(None, (short, limits))))
@@ -417,9 +428,7 @@ class App(QObject):
             if retry_after:
                 self._next_allowed = max(self._next_allowed, time.monotonic() + retry_after)
                 status += f", пауза {math.ceil(retry_after)} с"
-            # Подробности ошибки открываются так же, как полный ответ.
-            self.answer = Answer(status, f"{status}\n{detail}" if detail else status)
-            self._status("error", status, self.answer.full)
+            self._error(status, detail)
             self._start_reset()
 
     def _start_reset(self) -> None:
