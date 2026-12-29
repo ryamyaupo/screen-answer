@@ -1,12 +1,15 @@
 """Мини-бар: тонкая полоска поверх окон, которая не забирает фокус ввода."""
 from __future__ import annotations
 
+import random
+
 from PyQt6.QtCore import QPoint, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QGuiApplication, QPainter
 from PyQt6.QtWidgets import QFrame, QLabel, QScrollArea, QVBoxLayout, QWidget
 
 PADDING = 6
 EDGE = 1  # отступ текста от того края экрана, к которому прижат бар
+CORNERS = ("bottom_right", "bottom_left", "top_right", "top_left")
 MATCHING = ("mini", "chameleon")  # виды, которые берут цвет фона
 MINI_SCALE = 0.8  # «мини» меньше обычного размера
 CONTRAST = 30  # насколько цифра отличается от светлого фона по яркости 0–255
@@ -58,6 +61,7 @@ class AnswerBar(QWidget):
         self._short = "Готов"
         self._full = "Готов"
         self._expanded = False
+        self._corner = random.choice(CORNERS)  # для position "random"
 
         self._background = QColor(options["background_color"])
         if not self._background.isValid():
@@ -115,6 +119,10 @@ class AnswerBar(QWidget):
         self._relayout()
         if self.isVisible():
             self._start_matching()
+
+    def next_corner(self) -> None:
+        """Другой угол для следующего ответа. Нужен только при position "random"."""
+        self._corner = random.choice([corner for corner in CORNERS if corner != self._corner])
 
     def _start_matching(self) -> None:
         if self._options["style"] in MATCHING:
@@ -178,7 +186,7 @@ class AnswerBar(QWidget):
 
         self._line.setVisible(not self._expanded)
         self._scroll.setVisible(self._expanded)
-        position = str(options["position"])
+        position = self._corner if options["position"] == "random" else str(options["position"])
         at_left, at_center = position.endswith("left"), position.endswith("center")
         left = right = PADDING
         if self._expanded:

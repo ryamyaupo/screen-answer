@@ -245,6 +245,7 @@ class App(QObject):
         # Пауза нужна, только если с экрана что-то убирается: рамка выделения или бар.
         delay = HIDE_DELAY_SEC if overlay or self.bar.isVisible() else 0
         self.bar.hide_bar()  # чтобы бар не попал в снимок
+        self.bar.next_corner()  # один раз на вопрос: «...», L и ответ появляются в одном месте
         self.tray.set_state("loading", "...")
         self._request_mode = self.mode
         self._future = self.worker.submit(self._process(self.request_id, rect, self.mode, marker, delay))
